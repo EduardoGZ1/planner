@@ -84,7 +84,19 @@ pub fn titlebar(
                 .id("titlebar-drag-region")
                 .window_control_area(WindowControlArea::Drag)
                 .flex_1()
-                .h_full(),
+                .h_full()
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_color(fg)
+                .child(icons::icon(icons::Icon::Logo, px(20.)).text_color(fg))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Daymark"),
+                ),
         )
         .child(icon_button(
             "titlebar-settings",

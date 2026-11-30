@@ -450,7 +450,7 @@ list
   Outputs every task as JSON, including its stable id.
 create --title TEXT [--description TEXT] [--date YYYY-MM-DD] [--time HH:MM]
        [--at RFC3339] [--duration MINUTES] [--space work|personal]
-routine --title TEXT --start HH:MM --end HH:MM --interval MINUTES
+routine --title TEXT --start HH:MM [--end HH:MM --interval MINUTES]
         [--days mon,tue,wed,thu,fri,sat,sun] [--date YYYY-MM-DD] [--description TEXT] [--duration MINUTES] [--space work|personal]
 routines
 delete-routine --id UUID
@@ -556,16 +556,26 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                     "space",
                 ],
             )?;
+            let start = take("start").ok_or("Informe --start")?;
+            let (end, interval) = match (take("end"), take("interval")) {
+                (None, None) => (start.clone(), 1),
+                (Some(end), Some(interval)) => {
+                    (end, interval.parse().map_err(|_| "Intervalo inválido")?)
+                }
+                _ => {
+                    return Err(
+                        "Informe --end e --interval juntos, ou omita ambos para uma vez ao dia"
+                            .into(),
+                    );
+                }
+            };
             Ok(Command::CreateRoutine {
                 title: take("title").ok_or("Informe --title")?,
                 description: take("description").unwrap_or_default(),
                 date: take("date"),
-                start: take("start").ok_or("Informe --start")?,
-                end: take("end").ok_or("Informe --end")?,
-                interval: take("interval")
-                    .ok_or("Informe --interval")?
-                    .parse()
-                    .map_err(|_| "Intervalo inválido")?,
+                start,
+                end,
+                interval,
                 weekdays: parse_weekdays(
                     &take("days").unwrap_or_else(|| "mon,tue,wed,thu,fri,sat,sun".into()),
                 )?,

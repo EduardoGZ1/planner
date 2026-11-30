@@ -2,7 +2,8 @@ use std::borrow::Cow;
 
 use gpui::{AssetSource, Pixels, Result, SharedString, Styled, Svg, svg};
 
-const ICON_FILES: [&str; 16] = [
+const ICON_FILES: [&str; 17] = [
+    "logo.svg",
     "settings.svg",
     "minus.svg",
     "square.svg",
@@ -23,6 +24,7 @@ const ICON_FILES: [&str; 16] = [
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
+    Logo,
     Settings,
     Minus,
     Square,
@@ -44,6 +46,7 @@ pub enum Icon {
 impl Icon {
     const fn file(self) -> &'static str {
         match self {
+            Self::Logo => "logo.svg",
             Self::Settings => "settings.svg",
             Self::Minus => "minus.svg",
             Self::Square => "square.svg",
@@ -79,6 +82,7 @@ impl AssetSource for Assets {
             return Ok(None);
         };
         let bytes: &'static [u8] = match file {
+            "logo.svg" => include_bytes!("../assets/icons/logo.svg"),
             "settings.svg" => include_bytes!("../assets/icons/settings.svg"),
             "minus.svg" => include_bytes!("../assets/icons/minus.svg"),
             "square.svg" => include_bytes!("../assets/icons/square.svg"),

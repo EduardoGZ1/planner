@@ -37,6 +37,7 @@ mod platform {
     const WM_RBUTTONUP: Uint = 0x0205;
     const WM_NCDESTROY: Uint = 0x0082;
     const WM_TRAY_CALLBACK: Uint = WM_APP + 0x41;
+    const WM_SETICON: Uint = 0x0080;
     const SW_HIDE: i32 = 0;
     const SW_SHOW: i32 = 5;
     const SW_RESTORE: i32 = 9;
@@ -88,6 +89,7 @@ mod platform {
     #[link(name = "user32")]
     unsafe extern "system" {
         fn LoadIconW(instance: Hwnd, name: *const u16) -> Hicon;
+        fn SendMessageW(hwnd: Hwnd, message: Uint, wparam: Wparam, lparam: Lparam) -> Lresult;
         fn ShowWindow(hwnd: Hwnd, command: i32) -> Bool;
         fn IsWindow(hwnd: Hwnd) -> Bool;
         fn IsWindowVisible(hwnd: Hwnd) -> Bool;
@@ -108,6 +110,22 @@ mod platform {
         fn PostQuitMessage(exit_code: i32);
     }
 
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> Hwnd;
+    }
+
+    fn app_icon() -> Hicon {
+        unsafe {
+            let icon = LoadIconW(GetModuleHandleW(null()), 1usize as *const u16);
+            if icon.is_null() {
+                LoadIconW(null_mut(), 32512usize as *const u16)
+            } else {
+                icon
+            }
+        }
+    }
+
     fn last_os_error() -> io::Error {
         io::Error::last_os_error()
     }
@@ -119,8 +137,7 @@ mod platform {
         data.id = TRAY_ID;
         data.flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         data.callback_message = WM_TRAY_CALLBACK;
-        // Use the standard application icon until the app ships a dedicated .ico.
-        data.icon = unsafe { LoadIconW(null_mut(), 32512usize as *const u16) };
+        data.icon = app_icon();
         let tip: Vec<u16> = "Daymark".encode_utf16().chain(std::iter::once(0)).collect();
         data.tip[..tip.len()].copy_from_slice(&tip);
         data
@@ -159,6 +176,11 @@ mod platform {
                 ));
             }
             let hwnd = main_hwnd;
+            let icon = app_icon();
+            unsafe {
+                SendMessageW(hwnd, WM_SETICON, 0, icon as isize);
+                SendMessageW(hwnd, WM_SETICON, 1, icon as isize);
+            }
             let state = Box::new(TrayState {
                 companion_hwnd: AtomicPtr::new(null_mut()),
             });

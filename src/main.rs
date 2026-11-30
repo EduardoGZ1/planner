@@ -56,14 +56,22 @@ fn main() {
                 .primary_display()
                 .map(|display| display.bounds())
                 .unwrap_or(Bounds::centered(None, size(px(1440.), px(900.)), cx));
+            let usable_bounds = cx
+                .primary_display()
+                .map(|display| display.visible_bounds())
+                .unwrap_or(display_bounds);
+            let margin = px(24.);
+            let minimum_size = size(
+                (usable_bounds.size.width - margin * 2.).max(px(360.)),
+                (usable_bounds.size.height - margin * 2.).max(px(520.)),
+            );
             let planner = cx.new(|cx| Planner::new(cx));
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(1200.), px(750.)),
-                    cx,
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    usable_bounds.origin + point(margin, margin),
+                    minimum_size,
                 ))),
-                window_min_size: Some(size(px(360.), px(520.))),
+                window_min_size: Some(minimum_size),
                 titlebar: None,
                 show: !start_hidden,
                 ..Default::default()
@@ -296,11 +304,14 @@ struct Planner {
     draft_description: String,
     title_input: Entity<EditableTextState>,
     description_input: Entity<EditableTextState>,
+    description_scroll: ScrollHandle,
+    description_scroll_drag: Option<(Pixels, Pixels, Pixels)>,
     _text_input_subscriptions: Vec<Subscription>,
     draft_date: String,
     draft_time: String,
     draft_duration: String,
     draft_routine: bool,
+    draft_routine_once: bool,
     draft_routine_end: String,
     draft_routine_interval: String,
     draft_routine_days: [bool; 7],
@@ -683,11 +694,14 @@ impl Planner {
             draft_description: String::new(),
             title_input,
             description_input,
+            description_scroll: ScrollHandle::new(),
+            description_scroll_drag: None,
             _text_input_subscriptions: subscriptions,
             draft_date: today.format("%Y-%m-%d").to_string(),
             draft_time: "09:00".into(),
             draft_duration: "60".into(),
             draft_routine: false,
+            draft_routine_once: false,
             draft_routine_end: "18:00".into(),
             draft_routine_interval: "10".into(),
             draft_routine_days: [true; 7],
@@ -726,9 +740,12 @@ impl Planner {
 
     fn open_editor(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         self.editor_open = true;
+        self.description_scroll.set_offset(point(px(0.), px(0.)));
+        self.description_scroll_drag = None;
         self.date_picker_open = false;
         self.editor = index;
         self.draft_routine = false;
+        self.draft_routine_once = false;
         self.draft_routine_end = "18:00".into();
         self.draft_routine_interval = "10".into();
         self.draft_routine_days = [true; 7];
@@ -825,14 +842,18 @@ impl Planner {
             }
         };
         if self.draft_routine && self.editor.is_none() {
-            let interval = match task_input::parse_duration(&self.draft_routine_interval)
-                .and_then(task_cli::validate_duration)
-            {
-                Ok(value) => value,
-                Err(error) => {
-                    self.active_field = Field::RoutineInterval;
-                    self.editor_error = Some(error);
-                    return;
+            let interval = if self.draft_routine_once {
+                1
+            } else {
+                match task_input::parse_duration(&self.draft_routine_interval)
+                    .and_then(task_cli::validate_duration)
+                {
+                    Ok(value) => value,
+                    Err(error) => {
+                        self.active_field = Field::RoutineInterval;
+                        self.editor_error = Some(error);
+                        return;
+                    }
                 }
             };
             let response = task_cli::handle(
@@ -841,8 +862,12 @@ impl Planner {
                     title,
                     description,
                     date: date.map(|d| d.to_string()),
+                    end: if self.draft_routine_once {
+                        time.clone()
+                    } else {
+                        self.draft_routine_end.clone()
+                    },
                     start: time,
-                    end: self.draft_routine_end.clone(),
                     interval,
                     weekdays: self
                         .draft_routine_days
@@ -1864,6 +1889,7 @@ impl Render for Planner {
                     .child(
                         div()
                             .flex_1()
+                            .min_w(px(0.))
                             .id(SharedString::from(format!("task-card-{idx}")))
                             .cursor_pointer()
                             .ml(px(14.))
@@ -1890,6 +1916,8 @@ impl Render for Planner {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_1()
+                                    .min_w(px(0.))
                                     .items_center()
                                     .gap(px(12.))
                                     .child(
@@ -1933,14 +1961,15 @@ impl Render for Planner {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_shrink_0()
                                     .items_center()
                                     .gap(px(12.))
-                                    .child(
+                                    .children((!drawer).then(|| {
                                         text(status)
                                             .text_color(if is_next { next_accent } else { accent })
                                             .text_size(px(10.))
-                                            .font_weight(FontWeight::BOLD),
-                                    )
+                                            .font_weight(FontWeight::BOLD)
+                                    }))
                                     .child(task_checkbox(
                                         SharedString::from(format!("check-{idx}")),
                                         task.done,
@@ -2845,7 +2874,74 @@ impl Render for Planner {
             root = root.child(filter_popover);
         }
         if self.editor_open {
-            let day_controls = div().flex().gap(px(5.)).children(
+            let description_max = self.description_scroll.max_offset().y;
+            let description_height = px(68.);
+            let description_scrollbar = if description_max > px(0.) {
+                let thumb_height = (description_height
+                    * (description_height / (description_height + description_max)))
+                    .max(px(16.))
+                    .min(description_height);
+                let travel = description_height - thumb_height;
+                let top = px(9.)
+                    + travel
+                        * ((-self.description_scroll.offset().y / description_max).clamp(0., 1.));
+                let drag_planner = cx.entity().downgrade();
+                let release_planner = cx.entity().downgrade();
+                Some(
+                    div()
+                        .id("description-scrollbar")
+                        .absolute()
+                        .right(px(5.))
+                        .top(top)
+                        .w(px(7.))
+                        .h(thumb_height)
+                        .rounded_full()
+                        .bg(strong)
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                this.description_scroll_drag = Some((
+                                    event.position.y,
+                                    this.description_scroll.offset().y,
+                                    travel,
+                                ));
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .on_mouse_move_all(move |event: &MouseMoveEvent, phase, _, _, cx| {
+                            if phase != DispatchPhase::Bubble || !event.dragging() {
+                                return;
+                            }
+                            let _ = drag_planner.update(cx, |this, cx| {
+                                if let Some((origin, offset, travel)) = this.description_scroll_drag
+                                {
+                                    if travel > px(0.) {
+                                        let max = this.description_scroll.max_offset().y;
+                                        let y = (offset
+                                            - max * ((event.position.y - origin) / travel))
+                                            .max(-max)
+                                            .min(px(0.));
+                                        this.description_scroll.set_offset(point(px(0.), y));
+                                        cx.notify();
+                                    }
+                                }
+                            });
+                        })
+                        .on_mouse_up_all(move |event: &MouseUpEvent, phase, _, _, cx| {
+                            if phase == DispatchPhase::Capture && event.button == MouseButton::Left
+                            {
+                                let _ = release_planner.update(cx, |this, _| {
+                                    this.description_scroll_drag = None;
+                                });
+                            }
+                        })
+                        .into_any_element(),
+                )
+            } else {
+                None
+            };
+            let day_controls = div().flex().flex_wrap().gap(px(5.)).children(
                 ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"]
                     .into_iter()
                     .enumerate()
@@ -2875,6 +2971,9 @@ impl Render for Planner {
                 date_picker,
                 self.date_picker_open,
                 (window.bounds().size.height - px(32.)).max(px(200.)),
+                (window.bounds().size.width - px(48.))
+                    .min(px(460.))
+                    .max(px(200.)),
                 dark,
                 panel,
                 raised,
@@ -2886,10 +2985,13 @@ impl Render for Planner {
                 self.description_input.read(cx).as_str(),
                 self.title_input.downgrade(),
                 self.description_input.downgrade(),
+                self.description_scroll.clone(),
+                description_scrollbar,
                 &self.draft_date,
                 &self.draft_time,
                 &self.draft_duration,
                 self.draft_routine,
+                self.draft_routine_once,
                 &self.draft_routine_end,
                 &self.draft_routine_interval,
                 day_controls,
@@ -2932,6 +3034,12 @@ impl Render for Planner {
                     this.draft_routine = !this.draft_routine;
                     this.active_field = Field::Idle;
                     this.date_picker_open = false;
+                    this.editor_error = None;
+                    cx.notify();
+                }),
+                cx.listener(|this, _, _, cx| {
+                    this.draft_routine_once = !this.draft_routine_once;
+                    this.active_field = Field::Idle;
                     this.editor_error = None;
                     cx.notify();
                 }),
@@ -4446,17 +4554,127 @@ fn editable_text(
 }
 
 #[inline(never)]
+fn option_toggle(
+    id: &'static str,
+    right_selected: bool,
+    left_label: &'static str,
+    right_label: &'static str,
+    width: Pixels,
+    background: Rgba,
+    selected_bg: Rgba,
+    fg: Rgba,
+    muted: Rgba,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let half = width / 2.;
+    let travel = half - px(3.);
+    let on_click = Rc::new(on_click);
+    let select_left = on_click.clone();
+    let select_right = on_click;
+    let indicator = div()
+        .absolute()
+        .top(px(3.))
+        .left(if right_selected { half } else { px(3.) })
+        .w(travel)
+        .h(px(34.))
+        .rounded(px(7.))
+        .bg(selected_bg)
+        .with_animation(
+            SharedString::from(format!("{id}-selection-{right_selected}")),
+            Animation::new(StdDuration::from_millis(180)).with_easing(ease_in_out),
+            move |element, progress| {
+                let x = if right_selected {
+                    px(3.) + travel * progress
+                } else {
+                    half - travel * progress
+                };
+                element.left(x)
+            },
+        );
+    div()
+        .id(id)
+        .relative()
+        .w(width)
+        .h(px(40.))
+        .min_h(px(40.))
+        .flex_shrink_0()
+        .rounded(px(10.))
+        .bg(background)
+        .flex()
+        .items_center()
+        .child(indicator)
+        .child(
+            div()
+                .id(SharedString::from(format!("{id}-left")))
+                .relative()
+                .w(half)
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_align(TextAlign::Center)
+                .text_size(px(12.))
+                .font_weight(if right_selected {
+                    FontWeight::NORMAL
+                } else {
+                    FontWeight::SEMIBOLD
+                })
+                .text_color(if right_selected { muted } else { rgb(0x23262B) })
+                .on_click(move |event, window, cx| {
+                    if right_selected {
+                        select_left(event, window, cx);
+                    }
+                    cx.stop_propagation();
+                })
+                .child(left_label),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("{id}-right")))
+                .relative()
+                .w(half)
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_align(TextAlign::Center)
+                .text_size(px(12.))
+                .font_weight(if right_selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if right_selected { rgb(0x23262B) } else { muted })
+                .on_click(move |event, window, cx| {
+                    if !right_selected {
+                        select_right(event, window, cx);
+                    }
+                    cx.stop_propagation();
+                })
+                .child(right_label),
+        )
+        .text_color(fg)
+}
+
+#[inline(never)]
 fn routine_fields(
     start: &str,
     end: &str,
     interval: &str,
+    once: bool,
+    toggle_width: Pixels,
     active: Field,
     cursor: usize,
     fg: Rgba,
     muted: Rgba,
     border: Rgba,
+    raised: Rgba,
+    accent: Rgba,
     error: Option<&str>,
     day_controls: impl IntoElement,
+    frequency_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     start_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     end_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     interval_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -4466,7 +4684,15 @@ fn routine_fields(
         .flex()
         .flex_col()
         .gap(px(4.))
-        .child(text("INÍCIO (HH:MM)").text_color(muted).text_size(px(11.)))
+        .child(
+            text(if once {
+                "HORÁRIO (HH:MM)"
+            } else {
+                "INÍCIO (HH:MM)"
+            })
+            .text_color(muted)
+            .text_size(px(11.)),
+        )
         .child(
             div()
                 .id("routine-start")
@@ -4549,18 +4775,26 @@ fn routine_fields(
         .gap(px(6.))
         .child(text("DIAS DA SEMANA").text_color(muted).text_size(px(11.)))
         .child(day_controls)
-        .child(
-            text("A rotina começa hoje. As tarefas serão criadas ao salvar.")
-                .text_color(muted)
-                .text_size(px(11.)),
-        )
+        .child(text("FREQUÊNCIA").text_color(muted).text_size(px(11.)))
+        .child(option_toggle(
+            "routine-frequency",
+            once,
+            "Várias vezes ao dia",
+            "Uma vez ao dia",
+            toggle_width,
+            raised,
+            accent,
+            fg,
+            muted,
+            frequency_click,
+        ))
         .child(
             div()
                 .flex()
                 .gap(px(10.))
                 .child(start_column)
-                .child(end_column)
-                .child(interval_column),
+                .children((!once).then_some(end_column))
+                .children((!once).then_some(interval_column)),
         )
         .children(error.map(|message| {
             text(message.to_string())
@@ -4573,6 +4807,7 @@ fn editor_panel(
     date_picker: impl IntoElement + 'static,
     calendar_open: bool,
     available_height: Pixels,
+    available_width: Pixels,
     dark: bool,
     panel: Rgba,
     raised: Rgba,
@@ -4584,10 +4819,13 @@ fn editor_panel(
     description: &str,
     title_input: WeakEntity<EditableTextState>,
     description_input: WeakEntity<EditableTextState>,
+    description_scroll: ScrollHandle,
+    description_scrollbar: Option<AnyElement>,
     date: &str,
     time: &str,
     duration: &str,
     routine: bool,
+    routine_once: bool,
     routine_end: &str,
     routine_interval: &str,
     day_controls: impl IntoElement,
@@ -4608,6 +4846,7 @@ fn editor_panel(
     duration_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     duration_blur: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     routine_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    routine_frequency_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     routine_start_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     routine_end_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     routine_interval_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -4649,14 +4888,15 @@ fn editor_panel(
         .child(
             div()
                 .relative()
-                .w(px(460.))
+                .w(available_width)
                 .child(
                     div()
                         .id("task-editor-panel")
                         .on_click(|_, _, cx| cx.stop_propagation())
-                        .w(px(460.))
-                        .min_h(if calendar_open { px(720.) } else { px(0.) })
-                        .when(!calendar_open, |panel| panel.max_h(available_height).overflow_y_scroll())
+                        .w_full()
+                        .min_h(if calendar_open { available_height.min(px(720.)) } else { px(0.) })
+                        .max_h(available_height)
+                        .overflow_y_scroll()
                         .rounded(px(14.))
                         .border_1()
                         .border_color(border)
@@ -4720,7 +4960,8 @@ fn editor_panel(
                                 .caret_color(rgb_to_hsla(fg))
                                 .selection_color(rgb_to_hsla(accent))
                                 .caret_blink_interval(StdDuration::from_millis(650))
-                                .size_full()
+                                .w_full()
+                                .h(px(22.))
                                 .min_h_auto()
                                 .whitespace_nowrap()
                                 .text_size(px(13.))
@@ -4752,6 +4993,7 @@ fn editor_panel(
                 .child(
                     div()
                         .id("field-description")
+                        .relative()
                         .cursor_text()
                         .w_full()
                         .h(description_height)
@@ -4781,20 +5023,20 @@ fn editor_panel(
                                 .caret_color(rgb_to_hsla(fg))
                                 .selection_color(rgb_to_hsla(accent))
                                 .caret_blink_interval(StdDuration::from_millis(650))
-                                .w(px(384.))
+                                .w((available_width - px(88.)).max(px(100.)))
+                                .explicit_wrap_width((available_width - px(88.)).max(px(100.)))
                                 .h(px(68.))
+                                .flex()
+                                .flex_col()
                                 .whitespace_normal()
                                 .overflow_y_scroll()
+                                .track_scroll(&description_scroll)
                                 .text_size(px(13.))
                                 .text_color(fg),
-                        ),
+                        )
+                        .children(description_scrollbar),
                 )
                 .children(validation_message(active, Field::Description, error))
-                .child(
-                    text(format!("O título aceita até {MAX_TASK_TITLE_CHARS} caracteres. A descrição aceita até {MAX_TASK_DESCRIPTION_CHARS} caracteres."))
-                        .text_color(muted)
-                        .text_size(px(10.)),
-                )
                 .children((!routine).then(||
                     div()
                         .flex()
@@ -4974,8 +5216,8 @@ fn editor_panel(
                         )
                 ))
                 .children((routine && !editing).then(|| routine_fields(
-                    time, routine_end, routine_interval, active, cursor, fg, muted, border, error, day_controls,
-                    routine_start_click, routine_end_click, routine_interval_click,
+                    time, routine_end, routine_interval, routine_once, (available_width - px(48.)).min(px(300.)), active, cursor, fg, muted, border, raised, accent, error, day_controls,
+                    routine_frequency_click, routine_start_click, routine_end_click, routine_interval_click,
                 )))
                 .children((!editing).then(|| {
                     div().id("routine-toggle").cursor_pointer().flex().items_center().gap(px(8.)).text_color(fg).text_size(px(13.))
@@ -4990,25 +5232,7 @@ fn editor_panel(
                         .font_weight(FontWeight::BOLD),
                 )
                 .child(
-                    div()
-                        .id("field-space")
-                        .cursor_pointer()
-                        .h(px(42.))
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(border)
-                        .bg(raised)
-                        .px(px(12.))
-                        .flex()
-                        .items_center()
-                        .text_color(accent)
-                        .text_size(px(13.))
-                        .on_click(space_click)
-                        .child(if space == Space::Work {
-                            "●  Trabalho   (clique para trocar)"
-                        } else {
-                            "●  Pessoal   (clique para trocar)"
-                        }),
+                    option_toggle("field-space", space == Space::Personal, "Trabalho", "Pessoal", (available_width - px(48.)).min(px(300.)), raised, accent, fg, muted, space_click),
                 )
                 .child(
                     div()
@@ -5084,7 +5308,7 @@ fn editor_panel(
                 .tab_index(0)
                 .absolute()
                 .top(px(3.))
-                .right(px(-42.))
+                .right(px(8.))
                 .size(px(32.))
                 .rounded_full()
                 .border_1()
