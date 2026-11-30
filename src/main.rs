@@ -60,7 +60,7 @@ fn main() {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(1440.), px(900.)),
+                    size(px(1200.), px(750.)),
                     cx,
                 ))),
                 window_min_size: Some(size(px(360.), px(520.))),
@@ -114,7 +114,7 @@ fn main() {
                 let bounds = Bounds::new(display_bounds.origin + bounds.origin, bounds.size);
                 let widget_options = WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(320.), px(216.))),
+                    window_min_size: Some(size(px(320.), px(228.))),
                     titlebar: None,
                     is_resizable: false,
                     windows_window_background: WindowsWindowBackground::Transparent,
@@ -139,6 +139,7 @@ fn main() {
                                 .ok()
                                 .flatten();
                             if let Some(widget_hwnd) = widget_hwnd {
+                                hide_widget_from_taskbar(widget_hwnd);
                                 hide_native_window_border(widget_hwnd);
                                 set_native_window_topmost(
                                     widget_hwnd,
@@ -197,6 +198,18 @@ struct Task {
     duration: u16,
     space: Space,
     done: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    routine: Option<Routine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    routine_id: Option<uuid::Uuid>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Routine {
+    end: String,
+    interval: u16,
+    weekdays: Vec<u32>,
+    last_generated: Option<NaiveDate>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -214,6 +227,8 @@ enum Field {
     Date,
     Time,
     Duration,
+    RoutineEnd,
+    RoutineInterval,
     Profile,
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -264,6 +279,14 @@ struct Planner {
     dark: bool,
     theme_mode: preferences::ThemeMode,
     tasks: Vec<Task>,
+    agenda_scroll: ScrollHandle,
+    agenda_drag: Option<(Pixels, Pixels)>,
+    agenda_dragged: bool,
+    agenda_drag_sample: Option<(Pixels, std::time::Instant)>,
+    agenda_drag_velocity: Pixels,
+    agenda_scrollbar_drag: Option<(Pixels, Pixels, Pixels)>,
+    agenda_scroll_target: Option<Pixels>,
+    agenda_scroll_animating: bool,
     settings_open: bool,
     settings_overlay: Option<Entity<SettingsOverlay>>,
     system_appearance_subscription: Option<Subscription>,
@@ -277,6 +300,10 @@ struct Planner {
     draft_date: String,
     draft_time: String,
     draft_duration: String,
+    draft_routine: bool,
+    draft_routine_end: String,
+    draft_routine_interval: String,
+    draft_routine_days: [bool; 7],
     draft_space: Space,
     draft_cursor: usize,
     draft_select_all: bool,
@@ -310,6 +337,55 @@ struct Planner {
 }
 
 impl Planner {
+    fn scroll_agenda(&mut self, delta: Pixels, cx: &mut Context<Self>) {
+        let max = self.agenda_scroll.max_offset().y;
+        let current = self.agenda_scroll.offset().y;
+        let target = (self.agenda_scroll_target.unwrap_or(current) + delta)
+            .max(-max)
+            .min(px(0.));
+        self.agenda_scroll_target = Some(target);
+        if self.agenda_scroll_animating {
+            return;
+        }
+        self.agenda_scroll_animating = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(StdDuration::from_millis(16))
+                    .await;
+                let mut finished = false;
+                if this
+                    .update(cx, |planner, cx| {
+                        let Some(target) = planner.agenda_scroll_target else {
+                            planner.agenda_scroll_animating = false;
+                            finished = true;
+                            return;
+                        };
+                        let current = planner.agenda_scroll.offset();
+                        let remaining = target - current.y;
+                        let next = if remaining.abs() < px(0.5) {
+                            target
+                        } else {
+                            current.y + remaining * 0.22
+                        };
+                        planner.agenda_scroll.set_offset(point(current.x, next));
+                        if next == target {
+                            planner.agenda_scroll_target = None;
+                            planner.agenda_scroll_animating = false;
+                            finished = true;
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                    || finished
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn apply_system_appearance(&mut self, system_dark: bool, cx: &mut Context<Self>) {
         if self.theme_mode == preferences::ThemeMode::System {
             let dark = self.theme_mode.resolve_dark(system_dark);
@@ -343,7 +419,14 @@ impl Planner {
 
     fn window_control(&mut self, action: WindowControlAction, window: &mut Window, cx: &mut App) {
         match action {
-            WindowControlAction::Minimize => window.minimize_window(),
+            WindowControlAction::Minimize => {
+                #[cfg(windows)]
+                if let Some(tray) = &self._tray {
+                    tray.hide_main();
+                    return;
+                }
+                window.minimize_window();
+            }
             WindowControlAction::Maximize => window.zoom_window(),
             WindowControlAction::Close => {
                 #[cfg(windows)]
@@ -415,6 +498,14 @@ impl Planner {
                 }
                 Err(error) => Err(error),
             },
+            Field::RoutineEnd => task_input::normalize_time(&self.draft_routine_end).map(|time| {
+                self.draft_routine_end = time;
+            }),
+            Field::RoutineInterval => task_input::parse_duration(&self.draft_routine_interval)
+                .and_then(task_cli::validate_duration)
+                .map(|minutes| {
+                    self.draft_routine_interval = minutes.to_string();
+                }),
             Field::Idle | Field::Title | Field::Description | Field::Profile => Ok(()),
         };
         match result {
@@ -440,7 +531,7 @@ impl Planner {
         cx.spawn(async move |this, cx| {
             while let Ok(pending) = command_rx.recv().await {
                 let _ = this.update(cx, |planner, cx| {
-                    let is_read_only = matches!(&pending.command, task_cli::Command::List);
+                    let is_read_only = matches!(&pending.command, task_cli::Command::List | task_cli::Command::ListRoutines);
                     let before = planner.tasks.clone();
                     let mut response = if !is_read_only && planner.editor_open {
                         task_cli::Response {
@@ -480,6 +571,46 @@ impl Planner {
             }
         })
         .detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(StdDuration::from_secs(15))
+                    .await;
+                if this
+                    .update(cx, |planner, cx| {
+                        if planner.editor_open || !planner.persistence_writable {
+                            return;
+                        }
+                        let before = planner.tasks.clone();
+                        if task_cli::generate_routines(
+                            &mut planner.tasks,
+                            Local::now().date_naive(),
+                            None,
+                        ) {
+                            match persistence::save_tasks(&planner.tasks) {
+                                Ok(()) => {
+                                    planner.completing_tasks.clear();
+                                    planner.hovered_task = None;
+                                    planner.task_menu_open = None;
+                                    planner.persistence_error = None;
+                                    cx.notify();
+                                }
+                                Err(error) => {
+                                    planner.tasks = before;
+                                    planner.persistence_error =
+                                        Some(format!("Falha ao gerar tarefas da rotina: {error}"));
+                                    cx.notify();
+                                }
+                            }
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
         let today = Local::now().date_naive();
         let (preferences, preferences_writable, preferences_error) = match preferences::load() {
             preferences::LoadResult::Loaded(preferences) => (preferences, true, None),
@@ -500,7 +631,8 @@ impl Planner {
         #[cfg(not(windows))]
         let (startup_enabled, startup_error) = (false, None);
 
-        let (tasks, persistence_writable, persistence_error) = match persistence::load_tasks() {
+        let (mut tasks, persistence_writable, mut persistence_error) = match persistence::load_tasks(
+        ) {
             persistence::LoadResult::Loaded(tasks) => (tasks, true, None),
             persistence::LoadResult::Missing => (Vec::new(), true, None),
             persistence::LoadResult::Failed(error) => (
@@ -511,6 +643,15 @@ impl Planner {
                 )),
             ),
         };
+        if persistence_writable {
+            let before = tasks.clone();
+            if task_cli::generate_routines(&mut tasks, today, None) {
+                if let Err(error) = persistence::save_tasks(&tasks) {
+                    tasks = before;
+                    persistence_error = Some(format!("Falha ao gerar tarefas da rotina: {error}"));
+                }
+            }
+        }
         let effective_dark = preferences.effective_dark(false);
         let title_input = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
         let description_input = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
@@ -525,6 +666,14 @@ impl Planner {
             dark: effective_dark,
             theme_mode: preferences.theme_mode,
             tasks,
+            agenda_scroll: ScrollHandle::new(),
+            agenda_drag: None,
+            agenda_dragged: false,
+            agenda_drag_sample: None,
+            agenda_drag_velocity: px(0.),
+            agenda_scrollbar_drag: None,
+            agenda_scroll_target: None,
+            agenda_scroll_animating: false,
             settings_open: false,
             settings_overlay: None,
             system_appearance_subscription: None,
@@ -538,6 +687,10 @@ impl Planner {
             draft_date: today.format("%Y-%m-%d").to_string(),
             draft_time: "09:00".into(),
             draft_duration: "60".into(),
+            draft_routine: false,
+            draft_routine_end: "18:00".into(),
+            draft_routine_interval: "10".into(),
+            draft_routine_days: [true; 7],
             draft_space: Space::Work,
             draft_cursor: 0,
             draft_select_all: false,
@@ -575,6 +728,10 @@ impl Planner {
         self.editor_open = true;
         self.date_picker_open = false;
         self.editor = index;
+        self.draft_routine = false;
+        self.draft_routine_end = "18:00".into();
+        self.draft_routine_interval = "10".into();
+        self.draft_routine_days = [true; 7];
         if let Some(i) = index {
             let task = &self.tasks[i];
             self.draft_title = task.title.clone();
@@ -587,10 +744,11 @@ impl Planner {
             self.draft_duration = task.duration.to_string();
             self.draft_space = task.space;
         } else {
+            let now = Local::now();
             self.draft_title.clear();
             self.draft_description.clear();
-            self.draft_date.clear();
-            self.draft_time = "09:00".into();
+            self.draft_date = now.format("%d/%m/%Y").to_string();
+            self.draft_time = now.format("%H:%M").to_string();
             self.draft_duration = "60".into();
             self.draft_space = Space::Work;
         }
@@ -632,7 +790,7 @@ impl Planner {
                 return;
             }
         };
-        let date = if self.draft_date.trim().is_empty() {
+        let date = if self.draft_routine || self.draft_date.trim().is_empty() {
             None
         } else {
             match task_input::parse_date(&self.draft_date, Local::now().date_naive()) {
@@ -652,8 +810,12 @@ impl Planner {
                 return;
             }
         };
-        let duration = match task_input::parse_duration(&self.draft_duration)
-            .and_then(task_cli::validate_duration)
+        let duration = match task_input::parse_duration(if self.draft_routine {
+            "60"
+        } else {
+            &self.draft_duration
+        })
+        .and_then(task_cli::validate_duration)
         {
             Ok(duration) => duration,
             Err(error) => {
@@ -662,6 +824,49 @@ impl Planner {
                 return;
             }
         };
+        if self.draft_routine && self.editor.is_none() {
+            let interval = match task_input::parse_duration(&self.draft_routine_interval)
+                .and_then(task_cli::validate_duration)
+            {
+                Ok(value) => value,
+                Err(error) => {
+                    self.active_field = Field::RoutineInterval;
+                    self.editor_error = Some(error);
+                    return;
+                }
+            };
+            let response = task_cli::handle(
+                &mut self.tasks,
+                task_cli::Command::CreateRoutine {
+                    title,
+                    description,
+                    date: date.map(|d| d.to_string()),
+                    start: time,
+                    end: self.draft_routine_end.clone(),
+                    interval,
+                    weekdays: self
+                        .draft_routine_days
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, enabled)| enabled.then_some(i as u32))
+                        .collect(),
+                    duration,
+                    space: self.draft_space,
+                },
+            );
+            if !response.ok {
+                self.editor_error = response.error;
+                return;
+            }
+            self.completing_tasks.clear();
+            self.hovered_task = None;
+            self.task_menu_open = None;
+            self.persist_tasks();
+            self.editor_open = false;
+            self.date_picker_open = false;
+            self.editor_error = None;
+            return;
+        }
         let task = Task {
             id: self
                 .editor
@@ -674,6 +879,10 @@ impl Planner {
             duration,
             space: self.draft_space,
             done: false,
+            routine: None,
+            routine_id: self
+                .editor
+                .and_then(|index| self.tasks.get(index).and_then(|task| task.routine_id)),
         };
         if let Some(index) = self.editor {
             let done = self.tasks[index].done;
@@ -780,7 +989,11 @@ impl Planner {
             }
             if matches!(
                 self.active_field,
-                Field::Date | Field::Time | Field::Duration
+                Field::Date
+                    | Field::Time
+                    | Field::Duration
+                    | Field::RoutineEnd
+                    | Field::RoutineInterval
             ) {
                 if self.validate_field(self.active_field) {
                     self.date_picker_open = false;
@@ -837,6 +1050,8 @@ impl Planner {
                     Field::Date => self.draft_date = value,
                     Field::Time => self.draft_time = value,
                     Field::Duration => self.draft_duration = value,
+                    Field::RoutineEnd => self.draft_routine_end = value,
+                    Field::RoutineInterval => self.draft_routine_interval = value,
                     Field::Profile => self.profile_name_draft = value,
                     _ => return,
                 }
@@ -876,6 +1091,8 @@ impl Planner {
             Field::Date => &mut self.draft_date,
             Field::Time => &mut self.draft_time,
             Field::Duration => &mut self.draft_duration,
+            Field::RoutineEnd => &mut self.draft_routine_end,
+            Field::RoutineInterval => &mut self.draft_routine_interval,
             Field::Idle => return,
             Field::Profile => &mut self.profile_name_draft,
         };
@@ -1000,6 +1217,8 @@ impl Planner {
             Field::Date => &self.draft_date,
             Field::Time => &self.draft_time,
             Field::Duration => &self.draft_duration,
+            Field::RoutineEnd => &self.draft_routine_end,
+            Field::RoutineInterval => &self.draft_routine_interval,
             Field::Idle => "",
             Field::Profile => &self.profile_name_draft,
         }
@@ -1275,6 +1494,9 @@ impl Planner {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.agenda_dragged {
+            return;
+        }
         self.task_menu_open = None;
         self.task_menu_position = None;
         self.toggle_task_done(index, self.task_status_filter == TaskStatusFilter::Open, cx);
@@ -1329,7 +1551,7 @@ impl Planner {
         {
             700
         } else {
-            300
+            550
         };
         cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -1404,6 +1626,9 @@ impl Planner {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.agenda_dragged {
+            return;
+        }
         if self.task_menu_open == Some(index) {
             self.task_menu_open = None;
             self.task_menu_position = None;
@@ -1496,6 +1721,9 @@ impl Render for Planner {
             .iter()
             .enumerate()
             .filter(|(index, task)| {
+                if task.routine.is_some() {
+                    return false;
+                }
                 let status_matches = match self.task_status_filter {
                     TaskStatusFilter::All => true,
                     TaskStatusFilter::Open => {
@@ -1997,10 +2225,49 @@ impl Render for Planner {
             .map(|picker| picker.into_any_element())
             .unwrap_or_else(|| div().into_any_element());
 
+        let scroll_height = self.agenda_scroll.bounds().size.height;
+        let scroll_max = self.agenda_scroll.max_offset().y;
+        let scrollbar = if scroll_max > px(0.) && scroll_height > px(0.) {
+            let track_height = (scroll_height - px(8.)).max(px(0.));
+            let thumb_height = (track_height * (scroll_height / (scroll_height + scroll_max)))
+                .max(px(24.))
+                .min(track_height);
+            let travel = track_height - thumb_height;
+            let thumb_top =
+                px(4.) + travel * ((-self.agenda_scroll.offset().y / scroll_max).clamp(0., 1.));
+            Some(
+                div()
+                    .id("agenda-scrollbar")
+                    .absolute()
+                    .right(px(4.))
+                    .top(thumb_top)
+                    .w(px(8.))
+                    .h(thumb_height)
+                    .rounded_full()
+                    .bg(strong)
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(fg))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            this.agenda_scrollbar_drag =
+                                Some((event.position.y, this.agenda_scroll.offset().y, travel));
+                            this.agenda_drag = None;
+                            this.agenda_dragged = true;
+                            this.agenda_scroll_target = None;
+                            cx.stop_propagation();
+                        }),
+                    ),
+            )
+        } else {
+            None
+        };
+
         let content = div()
             .id("tasks-content")
             .flex_1()
             .min_w(px(0.))
+            .min_h(px(0.))
             .flex()
             .flex_col()
             .px(px(if drawer { 18. } else { 32. }))
@@ -2108,6 +2375,7 @@ impl Render for Planner {
                 div()
                     .flex_1()
                     .min_h(px(0.))
+                    .relative()
                     .rounded(px(13.))
                     .border_1()
                     .border_color(border)
@@ -2152,15 +2420,126 @@ impl Render for Planner {
                                     .child("Adicionar tarefa"),
                             )
                     } else {
-                        div().id("agenda-list").flex_1().overflow_y_scroll().child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .px(px(15.))
-                                .py(px(8.))
-                                .children(rows),
-                        )
-                    }),
+                        let drag_planner = cx.entity().downgrade();
+                        let release_planner = cx.entity().downgrade();
+                        div()
+                            .id("agenda-list")
+                            .flex_1()
+                            .min_h(px(0.))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.agenda_scroll)
+                            .on_scroll_wheel(cx.listener(
+                                |this, event: &ScrollWheelEvent, window, cx| {
+                                    this.scroll_agenda(
+                                        event.delta.pixel_delta(window.line_height()).y,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                },
+                            ))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &MouseDownEvent, _, _| {
+                                    this.agenda_drag =
+                                        Some((event.position.y, this.agenda_scroll.offset().y));
+                                    this.agenda_dragged = false;
+                                    this.agenda_scroll_target = None;
+                                    this.agenda_drag_sample = Some((
+                                        this.agenda_scroll.offset().y,
+                                        std::time::Instant::now(),
+                                    ));
+                                    this.agenda_drag_velocity = px(0.);
+                                }),
+                            )
+                            .on_mouse_move_all(move |event: &MouseMoveEvent, phase, _, _, cx| {
+                                if phase != DispatchPhase::Bubble || !event.dragging() {
+                                    return;
+                                }
+                                let _ = drag_planner.update(cx, |this, cx| {
+                                    if let Some((origin, offset, travel)) =
+                                        this.agenda_scrollbar_drag
+                                    {
+                                        if travel > px(0.) {
+                                            let movement = (event.position.y - origin) / travel;
+                                            let max = this.agenda_scroll.max_offset().y;
+                                            let y = (offset - max * movement).max(-max).min(px(0.));
+                                            this.agenda_scroll.set_offset(point(
+                                                this.agenda_scroll.offset().x,
+                                                y,
+                                            ));
+                                            cx.notify();
+                                        }
+                                    } else if let Some((origin, offset)) = this.agenda_drag {
+                                        let movement = event.position.y - origin;
+                                        if movement.abs() > px(4.) {
+                                            this.agenda_dragged = true;
+                                        }
+                                        if this.agenda_dragged {
+                                            let current = this.agenda_scroll.offset();
+                                            let y = (offset + movement)
+                                                .max(-this.agenda_scroll.max_offset().y)
+                                                .min(px(0.));
+                                            let now = std::time::Instant::now();
+                                            if let Some((previous, at)) = this.agenda_drag_sample {
+                                                let millis =
+                                                    now.duration_since(at).as_secs_f32() * 1000.;
+                                                if millis >= 1. {
+                                                    let velocity = ((y - previous)
+                                                        * (16. / millis))
+                                                        .max(px(-35.))
+                                                        .min(px(35.));
+                                                    this.agenda_drag_velocity =
+                                                        this.agenda_drag_velocity * 0.35
+                                                            + velocity * 0.65;
+                                                    this.agenda_drag_sample = Some((y, now));
+                                                }
+                                            }
+                                            this.agenda_scroll.set_offset(point(current.x, y));
+                                            cx.notify();
+                                        }
+                                    }
+                                });
+                            })
+                            .on_mouse_up_all(move |event: &MouseUpEvent, phase, _, _, cx| {
+                                if phase == DispatchPhase::Capture
+                                    && event.button == MouseButton::Left
+                                {
+                                    let dragged = release_planner
+                                        .update(cx, |this, cx| {
+                                            let dragged =
+                                                this.agenda_drag.is_some() && this.agenda_dragged;
+                                            this.agenda_drag = None;
+                                            this.agenda_scrollbar_drag = None;
+                                            if dragged
+                                                && this.agenda_drag_sample.is_some_and(|(_, at)| {
+                                                    at.elapsed() < StdDuration::from_millis(100)
+                                                })
+                                            {
+                                                this.scroll_agenda(
+                                                    this.agenda_drag_velocity * 3.,
+                                                    cx,
+                                                );
+                                            }
+                                            this.agenda_drag_sample = None;
+                                            this.agenda_drag_velocity = px(0.);
+                                            dragged
+                                        })
+                                        .unwrap_or(false);
+                                    if dragged {
+                                        cx.stop_propagation();
+                                    }
+                                }
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .px(px(15.))
+                                    .py(px(8.))
+                                    .children(rows),
+                            )
+                    })
+                    .children(scrollbar),
             );
 
         let filter_popover = if self.filters_open {
@@ -2447,8 +2826,15 @@ impl Render for Planner {
             .flex_col()
             .relative()
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, event, _, cx| {
+            .on_key_down(cx.listener(|this, event, window, cx| {
                 if !this.settings_open {
+                    if this.editor_open {
+                        if this.title_input.focus_handle(cx).is_focused(window) {
+                            this.active_field = Field::Title;
+                        } else if this.description_input.focus_handle(cx).is_focused(window) {
+                            this.active_field = Field::Description;
+                        }
+                    }
                     this.edit_key(event, cx);
                     cx.notify();
                 }
@@ -2459,9 +2845,36 @@ impl Render for Planner {
             root = root.child(filter_popover);
         }
         if self.editor_open {
+            let day_controls = div().flex().gap(px(5.)).children(
+                ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, label)| {
+                        let selected = self.draft_routine_days[index];
+                        div()
+                            .id(SharedString::from(format!("routine-day-{index}")))
+                            .cursor_pointer()
+                            .px(px(8.))
+                            .py(px(6.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(if selected { strong } else { border })
+                            .bg(if selected { accent } else { raised })
+                            .text_color(if selected { rgb(0x23262B) } else { fg })
+                            .text_size(px(11.))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.draft_routine_days[index] = !this.draft_routine_days[index];
+                                this.editor_error = None;
+                                cx.notify();
+                            }))
+                            .child(label)
+                    })
+                    .collect::<Vec<_>>(),
+            );
             root = root.child(editor_panel(
                 date_picker,
                 self.date_picker_open,
+                (window.bounds().size.height - px(32.)).max(px(200.)),
                 dark,
                 panel,
                 raised,
@@ -2476,12 +2889,28 @@ impl Render for Planner {
                 &self.draft_date,
                 &self.draft_time,
                 &self.draft_duration,
+                self.draft_routine,
+                &self.draft_routine_end,
+                &self.draft_routine_interval,
+                day_controls,
                 self.editor_error.as_deref(),
                 self.draft_space,
                 self.active_field,
                 self.draft_cursor,
                 self.draft_select_all,
                 self.editor.is_some(),
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    this.active_field = Field::Title;
+                    this.date_picker_open = false;
+                    this.editor_error = None;
+                    cx.notify();
+                }),
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    this.active_field = Field::Description;
+                    this.date_picker_open = false;
+                    this.editor_error = None;
+                    cx.notify();
+                }),
                 cx.listener(|this, e, w, cx| this.field(Field::Title, e, w, cx)),
                 cx.listener(|this, e, w, cx| this.field(Field::Description, e, w, cx)),
                 cx.listener(|this, e, w, cx| this.open_date_picker(e, w, cx)),
@@ -2499,6 +2928,16 @@ impl Render for Planner {
                     this.validate_field(Field::Duration);
                     cx.notify();
                 }),
+                cx.listener(|this, _, _, cx| {
+                    this.draft_routine = !this.draft_routine;
+                    this.active_field = Field::Idle;
+                    this.date_picker_open = false;
+                    this.editor_error = None;
+                    cx.notify();
+                }),
+                cx.listener(|this, e, w, cx| this.field(Field::Time, e, w, cx)),
+                cx.listener(|this, e, w, cx| this.field(Field::RoutineEnd, e, w, cx)),
+                cx.listener(|this, e, w, cx| this.field(Field::RoutineInterval, e, w, cx)),
                 cx.listener(|this, e, w, cx| this.toggle_space(e, w, cx)),
                 cx.listener(|this, e, w, cx| this.save(e, w, cx)),
                 cx.listener(|this, e, w, cx| this.cancel(e, w, cx)),
@@ -3269,6 +3708,17 @@ impl WidgetWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         let subscription = cx.observe(&planner, |_, _, cx| cx.notify());
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(StdDuration::from_secs(1))
+                    .await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         Self {
             planner,
             display_bounds,
@@ -3280,9 +3730,7 @@ impl WidgetWindow {
 
 impl Render for WidgetWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let today = Local::now().date_naive();
-        let current_time = Local::now().format("%H:%M").to_string();
-        let current_minutes = time_minutes(&current_time);
+        let now = Local::now().naive_local();
         let planner = self.planner.read(cx);
         let position = planner.widget_position;
         let mut eligible: Vec<(usize, &Task)> = planner
@@ -3290,11 +3738,9 @@ impl Render for WidgetWindow {
             .iter()
             .enumerate()
             .filter(|(index, task)| {
-                (!task.done || planner.completing_tasks.contains_key(index))
-                    && task.date.is_some_and(|date| {
-                        date > today
-                            || (date == today && time_minutes(&task.time) >= current_minutes)
-                    })
+                task.routine.is_none()
+                    && (!task.done || planner.completing_tasks.contains_key(index))
+                    && task.date.is_some()
             })
             .collect();
         eligible.sort_by(|(_, a), (_, b)| a.date.cmp(&b.date).then(a.time.cmp(&b.time)));
@@ -3317,6 +3763,16 @@ impl Render for WidgetWindow {
                     .completing_tasks
                     .get(&source_index)
                     .is_some_and(|animation| animation.phase == CompletionPhase::Exiting),
+                imminent: task
+                    .date
+                    .and_then(|date| {
+                        let minutes = time_minutes(&task.time);
+                        date.and_hms_opt(minutes / 60, minutes % 60, 0)
+                    })
+                    .is_some_and(|scheduled| {
+                        let remaining = scheduled - now;
+                        remaining <= Duration::minutes(1)
+                    }),
             })
             .collect();
         let dark = planner.dark;
@@ -3435,6 +3891,32 @@ unsafe extern "system" {
         value: *const std::ffi::c_void,
         value_size: u32,
     ) -> i32;
+}
+
+#[cfg(windows)]
+fn hide_widget_from_taskbar(hwnd: *mut std::ffi::c_void) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    };
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let style = (style & !(WS_EX_APPWINDOW as isize)) | WS_EX_TOOLWINDOW as isize;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style);
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
 }
 
 #[cfg(windows)]
@@ -3963,9 +4445,134 @@ fn editable_text(
     text.child(after)
 }
 
+#[inline(never)]
+fn routine_fields(
+    start: &str,
+    end: &str,
+    interval: &str,
+    active: Field,
+    cursor: usize,
+    fg: Rgba,
+    muted: Rgba,
+    border: Rgba,
+    error: Option<&str>,
+    day_controls: impl IntoElement,
+    start_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    end_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    interval_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    let start_column = div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(text("INÍCIO (HH:MM)").text_color(muted).text_size(px(11.)))
+        .child(
+            div()
+                .id("routine-start")
+                .h(px(38.))
+                .px(px(10.))
+                .border_1()
+                .border_color(border)
+                .rounded(px(8.))
+                .flex()
+                .items_center()
+                .cursor_text()
+                .on_click(start_click)
+                .child(editable_text(
+                    "routine-start-text",
+                    start,
+                    "08:00",
+                    active == Field::Time,
+                    cursor,
+                    fg,
+                    muted,
+                )),
+        );
+    let end_field = div()
+        .id("routine-end")
+        .h(px(38.))
+        .px(px(10.))
+        .border_1()
+        .border_color(border)
+        .rounded(px(8.))
+        .flex()
+        .items_center()
+        .cursor_text()
+        .on_click(end_click)
+        .child(editable_text(
+            "routine-end-text",
+            end,
+            "18:00",
+            active == Field::RoutineEnd,
+            cursor,
+            fg,
+            muted,
+        ));
+    let interval_field = div()
+        .id("routine-interval")
+        .h(px(38.))
+        .px(px(10.))
+        .border_1()
+        .border_color(border)
+        .rounded(px(8.))
+        .flex()
+        .items_center()
+        .cursor_text()
+        .on_click(interval_click)
+        .child(editable_text(
+            "routine-interval-text",
+            interval,
+            "10",
+            active == Field::RoutineInterval,
+            cursor,
+            fg,
+            muted,
+        ));
+    let end_column = div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(text("FIM (HH:MM)").text_color(muted).text_size(px(11.)))
+        .child(end_field);
+    let interval_column = div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(text("INTERVALO (MIN)").text_color(muted).text_size(px(11.)))
+        .child(interval_field);
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(text("DIAS DA SEMANA").text_color(muted).text_size(px(11.)))
+        .child(day_controls)
+        .child(
+            text("A rotina começa hoje. As tarefas serão criadas ao salvar.")
+                .text_color(muted)
+                .text_size(px(11.)),
+        )
+        .child(
+            div()
+                .flex()
+                .gap(px(10.))
+                .child(start_column)
+                .child(end_column)
+                .child(interval_column),
+        )
+        .children(error.map(|message| {
+            text(message.to_string())
+                .text_color(rgb(0xB94A42))
+                .text_size(px(12.))
+        }))
+}
+
 fn editor_panel(
     date_picker: impl IntoElement + 'static,
     calendar_open: bool,
+    available_height: Pixels,
     dark: bool,
     panel: Rgba,
     raised: Rgba,
@@ -3980,12 +4587,18 @@ fn editor_panel(
     date: &str,
     time: &str,
     duration: &str,
+    routine: bool,
+    routine_end: &str,
+    routine_interval: &str,
+    day_controls: impl IntoElement,
     error: Option<&str>,
     space: Space,
     active: Field,
     cursor: usize,
     select_all: bool,
     editing: bool,
+    title_mouse_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    description_mouse_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     title_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     description_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     date_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -3994,6 +4607,10 @@ fn editor_panel(
     time_blur: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     duration_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     duration_blur: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    routine_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    routine_start_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    routine_end_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    routine_interval_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     space_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     save_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     cancel_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -4039,6 +4656,7 @@ fn editor_panel(
                         .on_click(|_, _, cx| cx.stop_propagation())
                         .w(px(460.))
                         .min_h(if calendar_open { px(720.) } else { px(0.) })
+                        .when(!calendar_open, |panel| panel.max_h(available_height).overflow_y_scroll())
                         .rounded(px(14.))
                         .border_1()
                         .border_color(border)
@@ -4092,6 +4710,7 @@ fn editor_panel(
                         .items_center()
                         .text_color(fg)
                         .text_size(px(13.))
+                        .capture_any_mouse_down(title_mouse_down)
                         .on_click(title_click)
                         .child(
                             text_input("title")
@@ -4152,6 +4771,7 @@ fn editor_panel(
                         .px(px(12.))
                         .py(px(9.))
                         .text_color(fg)
+                        .capture_any_mouse_down(description_mouse_down)
                         .on_click(description_click)
                         .child(
                             text_area("description")
@@ -4175,7 +4795,7 @@ fn editor_panel(
                         .text_color(muted)
                         .text_size(px(10.)),
                 )
-                .child(
+                .children((!routine).then(||
                     div()
                         .flex()
                         .gap(px(12.))
@@ -4247,7 +4867,7 @@ fn editor_panel(
                                 .flex_col()
                                 .gap(px(7.))
                                 .child(
-                                    text("HORA")
+                                    text(if routine { "INÍCIO" } else { "HORA" })
                                         .text_color(muted)
                                         .text_size(px(11.))
                                         .font_weight(FontWeight::BOLD),
@@ -4351,8 +4971,18 @@ fn editor_panel(
                                             error,
                                         )),
                                 ),
-                        ),
-                )
+                        )
+                ))
+                .children((routine && !editing).then(|| routine_fields(
+                    time, routine_end, routine_interval, active, cursor, fg, muted, border, error, day_controls,
+                    routine_start_click, routine_end_click, routine_interval_click,
+                )))
+                .children((!editing).then(|| {
+                    div().id("routine-toggle").cursor_pointer().flex().items_center().gap(px(8.)).text_color(fg).text_size(px(13.))
+                        .on_click(routine_toggle)
+                        .child(task_checkbox("routine-checkbox".into(), routine, false, px(22.), panel, raised, border, strong, accent, rgb(0x23262B), fg, false))
+                        .child("Criar rotina")
+                }))
                 .child(
                     text("ESPAÇO")
                         .text_color(muted)

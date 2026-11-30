@@ -27,6 +27,7 @@ pub struct WidgetTask {
     pub done: bool,
     pub checking: bool,
     pub exiting: bool,
+    pub imminent: bool,
 }
 
 /// Action requested by a widget control.
@@ -65,14 +66,60 @@ pub fn task_checkbox(
     let checkmark = if done {
         let checkmark = icons::icon(icons::Icon::Check, size * 0.72).text_color(cta_text);
         if animate_check {
-            checkmark
+            div()
+                .size(size * 0.72)
                 .with_animation(
                     SharedString::from(format!("task-checkbox-check-{id}")),
-                    Animation::new(Duration::from_millis(260)).with_easing(ease_out_back()),
-                    |icon, progress| {
-                        let scale = 0.55 + 0.45 * progress;
-                        icon.opacity(progress.clamp(0., 1.))
-                            .with_transformation(Transformation::scale(gpui::size(scale, scale)))
+                    Animation::new(Duration::from_millis(450)).with_easing(ease_in_out),
+                    move |element, progress| {
+                        element.child(
+                            canvas(
+                                |_, _, _| (),
+                                move |bounds, _, window, _| {
+                                    let progress = progress.clamp(0., 1.);
+                                    if progress <= 0. {
+                                        return;
+                                    }
+                                    let width = bounds.size.width;
+                                    let origin = bounds.origin;
+                                    let start =
+                                        origin + point(width * (5. / 24.), width * (12. / 24.));
+                                    let corner =
+                                        origin + point(width * (9. / 24.), width * (16. / 24.));
+                                    let finish =
+                                        origin + point(width * (19. / 24.), width * (6. / 24.));
+                                    let first = (progress / (2. / 7.)).min(1.);
+                                    let second = ((progress - 2. / 7.) / (5. / 7.)).clamp(0., 1.);
+                                    let tip = if second > 0. {
+                                        corner + (finish - corner) * second
+                                    } else {
+                                        start + (corner - start) * first
+                                    };
+                                    let stroke = width * (3. / 24.);
+                                    let mut path = PathBuilder::stroke(stroke);
+                                    path.move_to(start);
+                                    if second > 0. {
+                                        path.line_to(corner);
+                                    }
+                                    path.line_to(tip);
+                                    if let Ok(path) = path.build() {
+                                        window.paint_path(path, cta_text);
+                                    }
+                                    let radius = stroke * 0.5;
+                                    for center in [start, tip] {
+                                        window.paint_quad(
+                                            PaintQuad::new(Bounds::centered_at(
+                                                center,
+                                                gpui::size(stroke, stroke),
+                                            ))
+                                            .background(cta_text)
+                                            .corner_radii(radius),
+                                        );
+                                    }
+                                },
+                            )
+                            .size_full(),
+                        )
                     },
                 )
                 .into_any_element()
@@ -262,10 +309,10 @@ where
     )
 }
 
-/// Calculate widget bounds for a 320×184 logical-pixel widget.
+/// Calculate widget bounds for a 320×228 logical-pixel widget.
 /// `screen` is the available display size in GPUI logical pixels.
 pub fn widget_bounds(screen: Size<Pixels>, position: WidgetPosition) -> Bounds<Pixels> {
-    let size = size(px(320.), px(216.));
+    let size = size(px(320.), px(228.));
     let margin = px(24.);
     let right = (screen.width - size.width - margin).max(px(0.));
     let bottom = (screen.height - size.height - margin).max(px(0.));
@@ -378,6 +425,10 @@ pub fn compact_widget(
         let hover_id = WidgetHoverId::Task(index);
         let hovered = hovered_control == Some(hover_id);
         let exiting = task.exiting;
+        let alert = task.imminent && !task.done && !exiting;
+        let alert_bg = if dark { rgb(0x402126) } else { rgb(0xFFF0F0) };
+        let alert_hover = if dark { rgb(0x54292E) } else { rgb(0xFFE2E2) };
+        let alert_border = rgb(0xD84A4A);
         let hover_callback = on_hover.clone();
         let checkbox = task_checkbox(
             SharedString::from(format!("widget-task-check-{index}")),
@@ -407,7 +458,7 @@ pub fn compact_widget(
                 cx.stop_propagation();
             })
             .rounded(px(11.))
-            .h(px(72.))
+            .h(px(80.))
             .border_1()
             .border_color(border)
             .bg(surface)
@@ -435,19 +486,20 @@ pub fn compact_widget(
                     .font_weight(FontWeight::SEMIBOLD)
                     .truncate(),
             );
-        animate_task(
+        let card = animate_task(
             card,
             format!("nearest-card-{index}"),
             hovered,
             exiting,
-            72.,
-            surface,
-            hover,
-            border,
-            strong_border,
+            80.,
+            if alert { alert_bg } else { surface },
+            if alert { alert_hover } else { hover },
+            if alert { alert_border } else { border },
+            if alert { alert_border } else { strong_border },
             muted,
             muted,
-        )
+        );
+        shake_task(card, index, alert)
     });
 
     let upcoming = tasks.take(2).map(|task| {
@@ -457,6 +509,10 @@ pub fn compact_widget(
         let hover_id = WidgetHoverId::Task(index);
         let hovered = hovered_control == Some(hover_id);
         let exiting = task.exiting;
+        let alert = task.imminent && !task.done && !exiting;
+        let alert_bg = if dark { rgb(0x402126) } else { rgb(0xFFF0F0) };
+        let alert_hover = if dark { rgb(0x54292E) } else { rgb(0xFFE2E2) };
+        let alert_border = rgb(0xD84A4A);
         let hover_callback = on_hover.clone();
         let checkbox = task_checkbox(
             SharedString::from(format!("widget-task-check-{index}")),
@@ -478,6 +534,7 @@ pub fn compact_widget(
             .h(px(30.))
             .cursor_pointer()
             .rounded(px(6.))
+            .border_1()
             .px(px(5.))
             .on_hover(move |is_hovered, _, _| {
                 if !exiting {
@@ -509,19 +566,20 @@ pub fn compact_widget(
             )
             .child(checkbox);
 
-        animate_task(
+        let row = animate_task(
             row,
             format!("upcoming-task-{index}"),
             hovered,
             exiting,
             30.,
-            canvas,
-            hover,
-            canvas,
-            strong_border,
+            if alert { alert_bg } else { canvas },
+            if alert { alert_hover } else { hover },
+            if alert { alert_border } else { canvas },
+            if alert { alert_border } else { strong_border },
             muted,
             fg,
-        )
+        );
+        shake_task(row, index, alert)
     });
 
     let body = if let Some(nearest) = nearest {
@@ -529,7 +587,7 @@ pub fn compact_widget(
             .flex_1()
             .flex()
             .flex_col()
-            .gap(px(5.))
+            .gap(px(9.))
             .child(nearest)
             .children(upcoming)
     } else {
@@ -579,7 +637,7 @@ pub fn compact_widget(
 
     div()
         .w(px(320.))
-        .h(px(216.))
+        .h(px(228.))
         .rounded(px(14.))
         .border_1()
         .border_color(border)
@@ -602,4 +660,30 @@ pub fn compact_widget(
                 .child(restore_control),
         )
         .child(body)
+}
+
+fn shake_task(element: impl IntoElement + 'static, index: usize, imminent: bool) -> AnyElement {
+    let wrapper = div().relative().child(element);
+    if imminent {
+        wrapper
+            .with_animation(
+                SharedString::from(format!("widget-shake-{index}")),
+                Animation::new(Duration::from_millis(500)).repeat(),
+                |element, progress| {
+                    let (x, y) = if progress < 0.25 {
+                        (progress * 20., progress * 20.)
+                    } else if progress < 0.5 {
+                        ((0.5 - progress) * 20., (0.5 - progress) * 20.)
+                    } else if progress < 0.75 {
+                        (-(progress - 0.5) * 20., (progress - 0.5) * 20.)
+                    } else {
+                        (-(1. - progress) * 20., (1. - progress) * 20.)
+                    };
+                    element.left(px(x)).top(px(y))
+                },
+            )
+            .into_any_element()
+    } else {
+        wrapper.into_any_element()
+    }
 }

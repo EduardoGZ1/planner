@@ -1,4 +1,4 @@
-use chrono::{DateTime, FixedOffset, Local, NaiveDate};
+use chrono::{DateTime, Datelike, FixedOffset, Local, NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -12,6 +12,7 @@ const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(crate) enum Command {
     List,
+    ListRoutines,
     Create {
         title: String,
         #[serde(default)]
@@ -27,6 +28,17 @@ pub(crate) enum Command {
         #[serde(default)]
         at: Option<String>,
     },
+    CreateRoutine {
+        title: String,
+        description: String,
+        date: Option<String>,
+        start: String,
+        end: String,
+        interval: u16,
+        weekdays: Vec<u32>,
+        duration: u16,
+        space: Space,
+    },
     Update {
         id: Uuid,
         title: Option<String>,
@@ -40,6 +52,9 @@ pub(crate) enum Command {
         at: Option<String>,
     },
     Delete {
+        id: Uuid,
+    },
+    DeleteRoutine {
         id: Uuid,
     },
     SetDone {
@@ -79,7 +94,74 @@ fn default_duration() -> u16 {
 
 fn apply(tasks: &mut Vec<Task>, command: Command) -> Result<serde_json::Value, String> {
     match command {
-        Command::List => serde_json::to_value(&*tasks).map_err(|e| e.to_string()),
+        Command::List => serde_json::to_value(
+            tasks
+                .iter()
+                .filter(|task| task.routine.is_none())
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|e| e.to_string()),
+        Command::ListRoutines => serde_json::to_value(
+            tasks
+                .iter()
+                .filter(|task| task.routine.is_some())
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|e| e.to_string()),
+        Command::CreateRoutine {
+            title,
+            description,
+            date,
+            start,
+            end,
+            interval,
+            weekdays,
+            duration,
+            space,
+        } => {
+            let title = validate_title(title)?;
+            let description = validate_description(description)?;
+            let date = date
+                .as_deref()
+                .map(parse_date)
+                .transpose()?
+                .unwrap_or_else(|| Local::now().date_naive());
+            let start = task_input::normalize_time(&start)?;
+            let end = task_input::normalize_time(&end)?;
+            validate_duration(interval)?;
+            validate_duration(duration)?;
+            let start_minutes = crate::time_minutes(&start);
+            let end_minutes = crate::time_minutes(&end);
+            if end_minutes < start_minutes {
+                return Err("O horário final deve ser igual ou posterior ao inicial".into());
+            }
+            if weekdays.is_empty() || weekdays.iter().any(|day| *day > 6) {
+                return Err("Selecione ao menos um dia da semana válido".into());
+            }
+            let routine = Task {
+                id: Uuid::new_v4(),
+                title,
+                description,
+                date: Some(date),
+                time: start,
+                duration,
+                space,
+                done: false,
+                routine_id: None,
+                routine: Some(crate::Routine {
+                    end,
+                    interval,
+                    weekdays,
+                    last_generated: None,
+                }),
+            };
+            let result = routine.clone();
+            let now = Local::now().naive_local();
+            tasks.push(routine);
+            generate_routines(tasks, now.date(), Some((result.id, now)));
+            sort_tasks(tasks);
+            serde_json::to_value(result).map_err(|e| e.to_string())
+        }
         Command::Create {
             title,
             description,
@@ -99,6 +181,8 @@ fn apply(tasks: &mut Vec<Task>, command: Command) -> Result<serde_json::Value, S
                 duration: validate_duration(duration)?,
                 space,
                 done: false,
+                routine: None,
+                routine_id: None,
             };
             tasks.push(task.clone());
             sort_tasks(tasks);
@@ -157,8 +241,25 @@ fn apply(tasks: &mut Vec<Task>, command: Command) -> Result<serde_json::Value, S
         }
         Command::Delete { id } => {
             let index = find_task(tasks, id)?;
+            if tasks[index].routine.is_some() {
+                return Err(
+                    "Use task delete-routine para excluir uma rotina e suas tarefas".into(),
+                );
+            }
             let deleted = tasks.remove(index);
             serde_json::to_value(deleted).map_err(|e| e.to_string())
+        }
+        Command::DeleteRoutine { id } => {
+            let index = find_task(tasks, id)?;
+            if tasks[index].routine.is_none() {
+                return Err("O ID informado não é de uma rotina".into());
+            }
+            let removed = tasks
+                .iter()
+                .filter(|task| task.routine_id == Some(id))
+                .count();
+            tasks.retain(|task| task.id != id && task.routine_id != Some(id));
+            Ok(serde_json::json!({"routine_id": id, "deleted_tasks": removed}))
         }
         Command::SetDone { id, done } => {
             let index = find_task(tasks, id)?;
@@ -166,6 +267,65 @@ fn apply(tasks: &mut Vec<Task>, command: Command) -> Result<serde_json::Value, S
             serde_json::to_value(&tasks[index]).map_err(|e| e.to_string())
         }
     }
+}
+
+pub(crate) fn generate_routines(
+    tasks: &mut Vec<Task>,
+    today: NaiveDate,
+    creation_cutoff: Option<(Uuid, NaiveDateTime)>,
+) -> bool {
+    let mut generated = Vec::new();
+    let mut changed = false;
+    for task in tasks.iter_mut() {
+        let Some(routine) = task.routine.as_mut() else {
+            continue;
+        };
+        if task.date.is_some_and(|start| today < start)
+            || routine.last_generated.is_some_and(|last| last >= today)
+        {
+            continue;
+        }
+        routine.last_generated = Some(today);
+        changed = true;
+        if !routine
+            .weekdays
+            .contains(&today.weekday().num_days_from_monday())
+        {
+            continue;
+        }
+        let start = crate::time_minutes(&task.time);
+        let end = crate::time_minutes(&routine.end);
+        if routine.interval == 0 || end < start {
+            continue;
+        }
+        for minute in (start..=end).step_by(usize::from(routine.interval)) {
+            if creation_cutoff.is_some_and(|(id, cutoff)| {
+                id == task.id
+                    && today
+                        .and_hms_opt(minute / 60, minute % 60, 0)
+                        .is_some_and(|scheduled| scheduled < cutoff)
+            }) {
+                continue;
+            }
+            generated.push(Task {
+                id: Uuid::new_v4(),
+                title: task.title.clone(),
+                description: task.description.clone(),
+                date: Some(today),
+                time: format!("{:02}:{:02}", minute / 60, minute % 60),
+                duration: task.duration,
+                space: task.space,
+                done: false,
+                routine: None,
+                routine_id: Some(task.id),
+            });
+        }
+    }
+    tasks.extend(generated);
+    if changed {
+        sort_tasks(tasks);
+    }
+    changed
 }
 
 fn find_task(tasks: &[Task], id: Uuid) -> Result<usize, String> {
@@ -274,7 +434,7 @@ pub(crate) fn run_cli(args: &[String]) -> i32 {
         }
         Err(error) => {
             eprintln!(
-                "{error}\n\nUso: daymark task <list|create|update|delete|complete|reopen> [opções]"
+                "{error}\n\nUso: daymark task <list|create|routine|routines|delete-routine|update|delete|complete|reopen> [opções]"
             );
             2
         }
@@ -284,12 +444,16 @@ pub(crate) fn run_cli(args: &[String]) -> i32 {
 fn print_help() {
     println!(
         r#"Daymark task CLI
-Usage: daymark task <list|create|update|delete|complete|reopen> [options]
+Usage: daymark task <list|create|routine|routines|delete-routine|update|delete|complete|reopen> [options]
 
 list
   Outputs every task as JSON, including its stable id.
 create --title TEXT [--description TEXT] [--date YYYY-MM-DD] [--time HH:MM]
        [--at RFC3339] [--duration MINUTES] [--space work|personal]
+routine --title TEXT --start HH:MM --end HH:MM --interval MINUTES
+        [--days mon,tue,wed,thu,fri,sat,sun] [--date YYYY-MM-DD] [--description TEXT] [--duration MINUTES] [--space work|personal]
+routines
+delete-routine --id UUID
 update --id UUID [--title TEXT] [--description TEXT] [--date YYYY-MM-DD|none]
        [--time HH:MM] [--at RFC3339] [--duration MINUTES] [--space work|personal]
 delete --id UUID
@@ -307,7 +471,7 @@ fn run_local(command: Command) -> Response {
         persistence::LoadResult::Missing => Vec::new(),
         persistence::LoadResult::Failed(error) => return Response::error(error),
     };
-    let is_read_only = matches!(&command, Command::List);
+    let is_read_only = matches!(&command, Command::List | Command::ListRoutines);
     let response = handle(&mut tasks, command);
     if response.ok && !is_read_only {
         if let Err(error) = persistence::save_tasks(&tasks) {
@@ -347,6 +511,10 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             reject_unknown(&values, &[])?;
             Ok(Command::List)
         }
+        "routines" => {
+            reject_unknown(&values, &[])?;
+            Ok(Command::ListRoutines)
+        }
         "create" => {
             reject_unknown(
                 &values,
@@ -371,6 +539,41 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                     .unwrap_or_else(default_duration),
                 space: parse_space(take("space").as_deref().unwrap_or("work"))?,
                 at: take("at"),
+            })
+        }
+        "routine" => {
+            reject_unknown(
+                &values,
+                &[
+                    "title",
+                    "description",
+                    "date",
+                    "start",
+                    "end",
+                    "interval",
+                    "days",
+                    "duration",
+                    "space",
+                ],
+            )?;
+            Ok(Command::CreateRoutine {
+                title: take("title").ok_or("Informe --title")?,
+                description: take("description").unwrap_or_default(),
+                date: take("date"),
+                start: take("start").ok_or("Informe --start")?,
+                end: take("end").ok_or("Informe --end")?,
+                interval: take("interval")
+                    .ok_or("Informe --interval")?
+                    .parse()
+                    .map_err(|_| "Intervalo inválido")?,
+                weekdays: parse_weekdays(
+                    &take("days").unwrap_or_else(|| "mon,tue,wed,thu,fri,sat,sun".into()),
+                )?,
+                duration: take("duration")
+                    .map(|v| v.parse().map_err(|_| "Duração inválida".to_string()))
+                    .transpose()?
+                    .unwrap_or_else(default_duration),
+                space: parse_space(take("space").as_deref().unwrap_or("work"))?,
             })
         }
         "update" => {
@@ -401,17 +604,38 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 at: take("at"),
             })
         }
-        "delete" | "complete" | "reopen" => {
+        "delete" | "delete-routine" | "complete" | "reopen" => {
             reject_unknown(&values, &["id"])?;
             let id = id()?;
             match verb {
                 "delete" => Ok(Command::Delete { id }),
+                "delete-routine" => Ok(Command::DeleteRoutine { id }),
                 "complete" => Ok(Command::SetDone { id, done: true }),
                 _ => Ok(Command::SetDone { id, done: false }),
             }
         }
         _ => Err(format!("Ação desconhecida: {verb}")),
     }
+}
+
+fn parse_weekdays(value: &str) -> Result<Vec<u32>, String> {
+    let mut days = Vec::new();
+    for day in value.split(',') {
+        let day = match day.trim().to_lowercase().as_str() {
+            "mon" | "seg" => 0,
+            "tue" | "ter" => 1,
+            "wed" | "qua" => 2,
+            "thu" | "qui" => 3,
+            "fri" | "sex" => 4,
+            "sat" | "sab" => 5,
+            "sun" | "dom" => 6,
+            _ => return Err("Dias inválidos: use mon,tue,wed,thu,fri,sat,sun".into()),
+        };
+        if !days.contains(&day) {
+            days.push(day);
+        }
+    }
+    Ok(days)
 }
 
 fn reject_unknown(
