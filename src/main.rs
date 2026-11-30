@@ -1,0 +1,4477 @@
+use chrono::{Datelike, Duration, Local, NaiveDate};
+use std::time::Duration as StdDuration;
+use std::{collections::HashMap, rc::Rc};
+
+use gpui::prelude::*;
+use gpui::*;
+use gpui_ce_elements::editable_text::{
+    EditableTextState, StringStorage, TextChanged,
+    actions::{DEFAULT_INPUT_CONTEXT, default_bindings},
+    text_area, text_input,
+};
+#[cfg(windows)]
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use serde::{Deserialize, Serialize};
+mod icons;
+mod persistence;
+mod preferences;
+mod settings_popup;
+mod startup;
+mod task_cli;
+mod task_input;
+#[cfg(windows)]
+mod task_ipc;
+mod titlebar;
+#[cfg(windows)]
+mod tray_widget;
+mod widget;
+use widget::{
+    WidgetAction, WidgetHoverId, WidgetPosition, WidgetTask, compact_widget, task_checkbox,
+    widget_bounds,
+};
+
+const MAX_TASK_TITLE_CHARS: usize = 48;
+const MAX_TASK_DESCRIPTION_CHARS: usize = 500;
+
+pub(crate) fn text(content: impl IntoElement) -> Div {
+    div().child(content)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        std::process::exit(task_cli::run_cli(&args));
+    }
+    #[cfg(windows)]
+    let _instance_guard = match task_ipc::acquire_instance() {
+        Some(guard) => guard,
+        None => return,
+    };
+    let start_hidden = cfg!(windows) && startup::starts_in_tray();
+    gpui_platform::application()
+        .with_assets(icons::Assets)
+        .run(move |cx| {
+            cx.bind_keys(default_bindings().as_keybindings(Some(DEFAULT_INPUT_CONTEXT)));
+            let display_bounds = cx
+                .primary_display()
+                .map(|display| display.bounds())
+                .unwrap_or(Bounds::centered(None, size(px(1440.), px(900.)), cx));
+            let planner = cx.new(|cx| Planner::new(cx));
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1440.), px(900.)),
+                    cx,
+                ))),
+                window_min_size: Some(size(px(360.), px(520.))),
+                titlebar: None,
+                show: !start_hidden,
+                ..Default::default()
+            };
+            let main_window = cx
+                .open_window(options, |window, cx| {
+                    #[cfg(windows)]
+                    let tray = {
+                        let hwnd = match HasWindowHandle::window_handle(window)
+                            .expect("get GPUI window handle")
+                            .as_raw()
+                        {
+                            RawWindowHandle::Win32(handle) => {
+                                handle.hwnd.get() as *mut std::ffi::c_void
+                            }
+                            _ => std::ptr::null_mut(),
+                        };
+                        let tray = tray_widget::WindowsTray::install(hwnd).ok();
+                        if start_hidden && tray.is_none() {
+                            show_native_window(window);
+                            window.activate();
+                        }
+                        tray
+                    };
+                    let system_dark = matches!(
+                        window.appearance(),
+                        WindowAppearance::Dark | WindowAppearance::VibrantDark
+                    );
+                    let _ = planner.update(cx, |this, cx| {
+                        this.apply_system_appearance(system_dark, cx);
+                        this.system_appearance_subscription =
+                            Some(cx.observe_window_appearance(window, |this, window, cx| {
+                                let system_dark = matches!(
+                                    window.appearance(),
+                                    WindowAppearance::Dark | WindowAppearance::VibrantDark
+                                );
+                                this.apply_system_appearance(system_dark, cx);
+                            }));
+                    });
+                    #[cfg(windows)]
+                    let _ = planner.update(cx, |this, _| this._tray = tray);
+                    planner.clone()
+                })
+                .expect("open planner");
+            if cfg!(windows) {
+                let position = planner.read(cx).widget_position;
+                let bounds = widget_bounds(display_bounds.size, position);
+                let bounds = Bounds::new(display_bounds.origin + bounds.origin, bounds.size);
+                let widget_options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(320.), px(216.))),
+                    titlebar: None,
+                    is_resizable: false,
+                    windows_window_background: WindowsWindowBackground::Transparent,
+                    kind: WindowKind::Normal,
+                    show: false,
+                    ..Default::default()
+                };
+                let planner_for_widget = planner.clone();
+                let widget_result = cx.open_window(widget_options, move |_, cx| {
+                    cx.new(|cx| WidgetWindow::new(planner_for_widget, display_bounds, cx))
+                });
+                match widget_result {
+                    Ok(widget_window) => {
+                        #[cfg(windows)]
+                        {
+                            let main_hwnd = main_window
+                                .update(cx, |_, window, _| native_window_handle(window))
+                                .ok()
+                                .flatten();
+                            let widget_hwnd = widget_window
+                                .update(cx, |_, window, _| native_window_handle(window))
+                                .ok()
+                                .flatten();
+                            if let Some(widget_hwnd) = widget_hwnd {
+                                hide_native_window_border(widget_hwnd);
+                                set_native_window_topmost(
+                                    widget_hwnd,
+                                    planner.read(cx).widget_always_on_top,
+                                );
+                                let _ = planner.update(cx, |this, _| {
+                                    this.widget_hwnd = widget_hwnd as usize;
+                                });
+                            }
+                            let attached =
+                                widget_hwnd.zip(main_hwnd).is_some_and(|(hwnd, main_hwnd)| {
+                                    planner.read(cx)._tray.as_ref().is_some_and(|tray| {
+                                        protect_widget_window(hwnd, main_hwnd)
+                                            && tray.attach_companion_window(hwnd).is_ok()
+                                    })
+                                });
+                            if attached && start_hidden {
+                                if let Some(hwnd) = widget_hwnd {
+                                    show_native_handle(hwnd);
+                                }
+                            }
+                            if start_hidden && !attached {
+                                let _ = main_window.update(cx, |_, window, _| {
+                                    show_native_window(window);
+                                    window.activate();
+                                });
+                            }
+                        }
+                        #[cfg(not(windows))]
+                        let _ = widget_window;
+                    }
+                    Err(_) =>
+                    {
+                        #[cfg(windows)]
+                        if start_hidden {
+                            let _ = main_window.update(cx, |_, window, _| {
+                                show_native_window(window);
+                                window.activate();
+                            });
+                        }
+                    }
+                }
+            }
+        });
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Task {
+    #[serde(default = "uuid::Uuid::new_v4")]
+    id: uuid::Uuid,
+    title: String,
+    #[serde(default)]
+    description: String,
+    date: Option<NaiveDate>,
+    time: String,
+    duration: u16,
+    space: Space,
+    done: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Space {
+    #[default]
+    Work,
+    Personal,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Field {
+    Idle,
+    Title,
+    Description,
+    Date,
+    Time,
+    Duration,
+    Profile,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum TaskStatusFilter {
+    All,
+    Open,
+    Done,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TaskSpaceFilter {
+    All,
+    Work,
+    Personal,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TaskDateFilter {
+    Upcoming,
+    All,
+    Today,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompletionPhase {
+    Checking,
+    Exiting,
+}
+
+#[derive(Clone, Copy)]
+struct CompletionAnimation {
+    id: u64,
+    phase: CompletionPhase,
+    remove_after: bool,
+}
+
+#[derive(Clone, Copy)]
+enum WindowControlAction {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+struct Planner {
+    profile_name: String,
+    profile_name_draft: String,
+    profile_error: Option<String>,
+    dark: bool,
+    theme_mode: preferences::ThemeMode,
+    tasks: Vec<Task>,
+    settings_open: bool,
+    settings_overlay: Option<Entity<SettingsOverlay>>,
+    system_appearance_subscription: Option<Subscription>,
+    editor_open: bool,
+    editor: Option<usize>,
+    draft_title: String,
+    draft_description: String,
+    title_input: Entity<EditableTextState>,
+    description_input: Entity<EditableTextState>,
+    _text_input_subscriptions: Vec<Subscription>,
+    draft_date: String,
+    draft_time: String,
+    draft_duration: String,
+    draft_space: Space,
+    draft_cursor: usize,
+    draft_select_all: bool,
+    task_status_filter: TaskStatusFilter,
+    task_space_filter: TaskSpaceFilter,
+    task_date_filter: TaskDateFilter,
+    filters_open: bool,
+    task_menu_open: Option<usize>,
+    task_menu_position: Option<Point<Pixels>>,
+    editor_error: Option<String>,
+    date_picker_open: bool,
+    date_picker_month: NaiveDate,
+    calendar_cursor: NaiveDate,
+    active_field: Field,
+    focus: FocusHandle,
+    widget_position: WidgetPosition,
+    widget_always_on_top: bool,
+    widget_hwnd: usize,
+    preferences_writable: bool,
+    preferences_error: Option<String>,
+    widget_hovered: Option<WidgetHoverId>,
+    startup_enabled: bool,
+    startup_error: Option<String>,
+    persistence_writable: bool,
+    persistence_error: Option<String>,
+    hovered_task: Option<usize>,
+    completing_tasks: HashMap<usize, CompletionAnimation>,
+    next_completion_id: u64,
+    #[cfg(windows)]
+    _tray: Option<tray_widget::WindowsTray>,
+}
+
+impl Planner {
+    fn apply_system_appearance(&mut self, system_dark: bool, cx: &mut Context<Self>) {
+        if self.theme_mode == preferences::ThemeMode::System {
+            let dark = self.theme_mode.resolve_dark(system_dark);
+            if self.dark != dark {
+                self.dark = dark;
+                cx.notify();
+            }
+        }
+    }
+
+    fn set_widget_hovered(&mut self, hovered: Option<WidgetHoverId>, cx: &mut Context<Self>) {
+        if self.widget_hovered != hovered {
+            self.widget_hovered = hovered;
+            cx.notify();
+        }
+    }
+
+    fn set_task_hovered(&mut self, index: usize, hovered: bool, cx: &mut Context<Self>) {
+        let next = if hovered {
+            Some(index)
+        } else if self.hovered_task == Some(index) {
+            None
+        } else {
+            self.hovered_task
+        };
+        if self.hovered_task != next {
+            self.hovered_task = next;
+            cx.notify();
+        }
+    }
+
+    fn window_control(&mut self, action: WindowControlAction, window: &mut Window, cx: &mut App) {
+        match action {
+            WindowControlAction::Minimize => window.minimize_window(),
+            WindowControlAction::Maximize => window.zoom_window(),
+            WindowControlAction::Close => {
+                #[cfg(windows)]
+                if let Some(tray) = &self._tray {
+                    tray.hide_main();
+                    return;
+                }
+                window.remove_window();
+                cx.quit();
+            }
+        }
+    }
+
+    fn persist_preferences(&mut self) {
+        if !self.preferences_writable {
+            return;
+        }
+        let preferences = preferences::Preferences {
+            profile_name: self.profile_name.clone(),
+            theme_mode: self.theme_mode,
+            dark: self.dark,
+            widget_corner: preference_from_widget_position(self.widget_position).into(),
+            widget_always_on_top: self.widget_always_on_top,
+        };
+        match preferences::save(&preferences) {
+            Ok(()) => self.preferences_error = None,
+            Err(error) => {
+                self.preferences_error = Some(format!("Falha ao salvar preferências: {error}"));
+            }
+        }
+    }
+
+    fn save_profile(&mut self) {
+        let profile_name = self.profile_name_draft.trim();
+        if profile_name.is_empty() {
+            self.profile_error = Some("Informe um nome de perfil.".into());
+            return;
+        }
+        self.profile_name = profile_name.to_string();
+        self.profile_name_draft = self.profile_name.clone();
+        self.profile_error = None;
+        self.active_field = Field::Idle;
+        self.persist_preferences();
+    }
+
+    fn validate_field(&mut self, field: Field) -> bool {
+        let today = Local::now().date_naive();
+        let result = match field {
+            Field::Date if self.draft_date.trim().is_empty() => Ok(()),
+            Field::Date => match task_input::parse_date(&self.draft_date, today) {
+                Ok(date) => {
+                    self.draft_date = date.format("%d/%m/%Y").to_string();
+                    self.date_picker_month = first_of_month(date);
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            },
+            Field::Time => match task_input::normalize_time(&self.draft_time) {
+                Ok(time) => {
+                    self.draft_time = time;
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            },
+            Field::Duration => match task_input::parse_duration(&self.draft_duration) {
+                Ok(minutes) => {
+                    self.draft_duration = minutes.to_string();
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            },
+            Field::Idle | Field::Title | Field::Description | Field::Profile => Ok(()),
+        };
+        match result {
+            Ok(()) => {
+                self.draft_cursor = self.active_draft().chars().count();
+                self.editor_error = None;
+                true
+            }
+            Err(error) => {
+                self.editor_error = Some(error);
+                false
+            }
+        }
+    }
+
+    fn new(cx: &mut Context<Self>) -> Self {
+        #[cfg(windows)]
+        let (command_tx, command_rx) = async_channel::unbounded();
+        #[cfg(not(windows))]
+        let (_command_tx, command_rx) = async_channel::unbounded();
+        #[cfg(windows)]
+        task_ipc::start_server(command_tx);
+        cx.spawn(async move |this, cx| {
+            while let Ok(pending) = command_rx.recv().await {
+                let _ = this.update(cx, |planner, cx| {
+                    let is_read_only = matches!(&pending.command, task_cli::Command::List);
+                    let before = planner.tasks.clone();
+                    let mut response = if !is_read_only && planner.editor_open {
+                        task_cli::Response {
+                            ok: false, result: None,
+                            error: Some("Feche o editor de tarefa antes de alterá-las pela CLI".into()),
+                        }
+                    } else if !is_read_only && !planner.persistence_writable {
+                        task_cli::Response {
+                            ok: false, result: None,
+                            error: Some("Arquivo de tarefas não foi carregado; alterações bloqueadas para preservar os dados".into()),
+                        }
+                    } else {
+                        task_cli::handle(&mut planner.tasks, pending.command)
+                    };
+                    if response.ok && !is_read_only {
+                        match persistence::save_tasks(&planner.tasks) {
+                            Ok(()) => {
+                                planner.persistence_error = None;
+                                planner.completing_tasks.clear();
+                                planner.task_menu_open = None;
+                                planner.task_menu_position = None;
+                                planner.hovered_task = None;
+                                cx.notify();
+                            }
+                            Err(error) => {
+                                planner.tasks = before;
+                                planner.persistence_error =
+                                    Some(format!("Falha ao salvar tarefas: {error}"));
+                                response.ok = false;
+                                response.result = None;
+                                response.error = Some(format!("Falha ao salvar tarefas: {error}"));
+                            }
+                        }
+                    }
+                    let _ = pending.reply.send(response);
+                });
+            }
+        })
+        .detach();
+        let today = Local::now().date_naive();
+        let (preferences, preferences_writable, preferences_error) = match preferences::load() {
+            preferences::LoadResult::Loaded(preferences) => (preferences, true, None),
+            preferences::LoadResult::Missing => (preferences::Preferences::default(), true, None),
+            preferences::LoadResult::Failed(error) => (
+                preferences::Preferences::default(),
+                false,
+                Some(format!(
+                    "Preferências não carregadas; arquivo preservado. Alterações não serão gravadas. ({error})"
+                )),
+            ),
+        };
+        #[cfg(windows)]
+        let (startup_enabled, startup_error) = match startup::is_registered() {
+            Ok(enabled) => (enabled, None),
+            Err(error) => (false, Some(error.to_string())),
+        };
+        #[cfg(not(windows))]
+        let (startup_enabled, startup_error) = (false, None);
+
+        let (tasks, persistence_writable, persistence_error) = match persistence::load_tasks() {
+            persistence::LoadResult::Loaded(tasks) => (tasks, true, None),
+            persistence::LoadResult::Missing => (Vec::new(), true, None),
+            persistence::LoadResult::Failed(error) => (
+                Vec::new(),
+                false,
+                Some(format!(
+                    "Não foi possível carregar tarefas; arquivo preservado. Alterações desta sessão não serão gravadas. ({error})"
+                )),
+            ),
+        };
+        let effective_dark = preferences.effective_dark(false);
+        let title_input = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
+        let description_input = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
+        let subscriptions = vec![
+            cx.subscribe(&title_input, |_, _, _: &TextChanged, cx| cx.notify()),
+            cx.subscribe(&description_input, |_, _, _: &TextChanged, cx| cx.notify()),
+        ];
+        Self {
+            profile_name: preferences.profile_name.clone(),
+            profile_name_draft: preferences.profile_name,
+            profile_error: None,
+            dark: effective_dark,
+            theme_mode: preferences.theme_mode,
+            tasks,
+            settings_open: false,
+            settings_overlay: None,
+            system_appearance_subscription: None,
+            editor_open: false,
+            editor: None,
+            draft_title: String::new(),
+            draft_description: String::new(),
+            title_input,
+            description_input,
+            _text_input_subscriptions: subscriptions,
+            draft_date: today.format("%Y-%m-%d").to_string(),
+            draft_time: "09:00".into(),
+            draft_duration: "60".into(),
+            draft_space: Space::Work,
+            draft_cursor: 0,
+            draft_select_all: false,
+            task_status_filter: TaskStatusFilter::Open,
+            task_space_filter: TaskSpaceFilter::All,
+            task_date_filter: TaskDateFilter::Upcoming,
+            filters_open: false,
+            task_menu_open: None,
+            task_menu_position: None,
+            editor_error: None,
+            date_picker_open: false,
+            date_picker_month: first_of_month(today),
+            calendar_cursor: today,
+            active_field: Field::Title,
+            focus: cx.focus_handle(),
+            widget_position: widget_position_from_preference(&preferences.widget_corner),
+            widget_always_on_top: preferences.widget_always_on_top,
+            widget_hwnd: 0,
+            preferences_writable,
+            preferences_error,
+            widget_hovered: None,
+            startup_enabled,
+            startup_error,
+            persistence_writable,
+            persistence_error,
+            hovered_task: None,
+            completing_tasks: HashMap::new(),
+            next_completion_id: 0,
+            #[cfg(windows)]
+            _tray: None,
+        }
+    }
+
+    fn open_editor(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor_open = true;
+        self.date_picker_open = false;
+        self.editor = index;
+        if let Some(i) = index {
+            let task = &self.tasks[i];
+            self.draft_title = task.title.clone();
+            self.draft_description = task.description.clone();
+            self.draft_date = task
+                .date
+                .map(|date| date.format("%d/%m/%Y").to_string())
+                .unwrap_or_default();
+            self.draft_time = task.time.clone();
+            self.draft_duration = task.duration.to_string();
+            self.draft_space = task.space;
+        } else {
+            self.draft_title.clear();
+            self.draft_description.clear();
+            self.draft_date.clear();
+            self.draft_time = "09:00".into();
+            self.draft_duration = "60".into();
+            self.draft_space = Space::Work;
+        }
+        self.date_picker_month =
+            task_input::parse_date(&self.draft_date, Local::now().date_naive())
+                .map(first_of_month)
+                .unwrap_or_else(|_| first_of_month(Local::now().date_naive()));
+        self.active_field = Field::Title;
+        let title = self.draft_title.clone();
+        let description = self.draft_description.clone();
+        self.title_input
+            .update(cx, |state, cx| state.emplace(&title, cx));
+        self.description_input
+            .update(cx, |state, cx| state.emplace(&description, cx));
+        window.focus(&self.title_input.focus_handle(cx), cx);
+        self.draft_cursor = self.draft_title.chars().count();
+        self.draft_select_all = false;
+        self.editor_error = None;
+    }
+
+    fn save_task(&mut self, cx: &mut Context<Self>) {
+        let title = match task_cli::validate_title(self.title_input.read(cx).as_str().to_string()) {
+            Ok(title) => title,
+            Err(error) => {
+                self.active_field = Field::Title;
+                self.select_active_draft();
+                self.editor_error = Some(error);
+                return;
+            }
+        };
+        let description = match task_cli::validate_description(
+            self.description_input.read(cx).as_str().to_string(),
+        ) {
+            Ok(description) => description,
+            Err(error) => {
+                self.active_field = Field::Description;
+                self.select_active_draft();
+                self.editor_error = Some(error);
+                return;
+            }
+        };
+        let date = if self.draft_date.trim().is_empty() {
+            None
+        } else {
+            match task_input::parse_date(&self.draft_date, Local::now().date_naive()) {
+                Ok(date) => Some(date),
+                Err(error) => {
+                    self.active_field = Field::Date;
+                    self.editor_error = Some(error);
+                    return;
+                }
+            }
+        };
+        let time = match task_input::normalize_time(&self.draft_time) {
+            Ok(time) => time,
+            Err(error) => {
+                self.active_field = Field::Time;
+                self.editor_error = Some(error);
+                return;
+            }
+        };
+        let duration = match task_input::parse_duration(&self.draft_duration)
+            .and_then(task_cli::validate_duration)
+        {
+            Ok(duration) => duration,
+            Err(error) => {
+                self.active_field = Field::Duration;
+                self.editor_error = Some(error);
+                return;
+            }
+        };
+        let task = Task {
+            id: self
+                .editor
+                .and_then(|index| self.tasks.get(index).map(|task| task.id))
+                .unwrap_or_else(uuid::Uuid::new_v4),
+            title,
+            description,
+            date,
+            time,
+            duration,
+            space: self.draft_space,
+            done: false,
+        };
+        if let Some(index) = self.editor {
+            let done = self.tasks[index].done;
+            self.tasks[index] = Task { done, ..task };
+        } else {
+            self.tasks.push(task);
+        }
+        self.tasks
+            .sort_by(|a, b| a.date.cmp(&b.date).then(a.time.cmp(&b.time)));
+        self.persist_tasks();
+        self.editor_open = false;
+        self.date_picker_open = false;
+        self.editor = None;
+        self.editor_error = None;
+    }
+
+    fn persist_tasks(&mut self) {
+        if !self.persistence_writable {
+            return;
+        }
+        match persistence::save_tasks(&self.tasks) {
+            Ok(()) => self.persistence_error = None,
+            Err(error) => {
+                self.persistence_error = Some(format!("Falha ao salvar tarefas: {error}"));
+            }
+        }
+    }
+
+    fn edit_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let modifiers = event.keystroke.modifiers;
+        if self.filters_open && key == "escape" {
+            self.filters_open = false;
+            return;
+        }
+        if self.task_menu_open.is_some() && key == "escape" {
+            self.task_menu_open = None;
+            self.task_menu_position = None;
+            return;
+        }
+        if self.settings_open && self.active_field != Field::Profile {
+            if key == "escape" {
+                self.settings_open = false;
+            }
+            return;
+        }
+        if !self.editor_open {
+            match self.active_field {
+                Field::Idle => return,
+                Field::Profile => match key {
+                    "escape" => {
+                        self.profile_name_draft = self.profile_name.clone();
+                        self.profile_error = None;
+                        self.active_field = Field::Idle;
+                        return;
+                    }
+                    "enter" => {
+                        self.save_profile();
+                        return;
+                    }
+                    _ => {}
+                },
+                _ => return,
+            }
+        }
+        if key == "escape" {
+            if self.date_picker_open {
+                self.date_picker_open = false;
+                return;
+            }
+            self.editor_open = false;
+            self.editor = None;
+            self.editor_error = None;
+            return;
+        }
+        if self.active_field == Field::Title {
+            if key == "enter" {
+                self.save_task(cx);
+            }
+            return;
+        }
+        if self.active_field == Field::Description {
+            if key == "enter" && (modifiers.control || modifiers.platform) {
+                self.save_task(cx);
+            }
+            return;
+        }
+        if key == "enter" {
+            if self.active_field == Field::Description && modifiers.shift {
+                let mut chars: Vec<char> = self.draft_description.chars().collect();
+                if self.draft_select_all {
+                    chars.clear();
+                    self.draft_cursor = 0;
+                }
+                if chars.len() < MAX_TASK_DESCRIPTION_CHARS {
+                    let cursor = self.draft_cursor.min(chars.len());
+                    chars.insert(cursor, '\n');
+                    self.draft_cursor = cursor + 1;
+                    self.draft_description = chars.into_iter().collect();
+                    self.editor_error = None;
+                }
+                self.draft_select_all = false;
+                return;
+            }
+            if matches!(
+                self.active_field,
+                Field::Date | Field::Time | Field::Duration
+            ) {
+                if self.validate_field(self.active_field) {
+                    self.date_picker_open = false;
+                }
+            } else {
+                self.save_task(cx);
+            }
+            return;
+        }
+        if (modifiers.control || modifiers.platform) && key.eq_ignore_ascii_case("a") {
+            self.draft_select_all = true;
+            self.draft_cursor = self.active_draft().chars().count();
+            return;
+        }
+        if modifiers.control || modifiers.platform {
+            if key.eq_ignore_ascii_case("c") {
+                if self.draft_select_all {
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        self.active_draft().to_string(),
+                    ));
+                }
+                return;
+            }
+            if key.eq_ignore_ascii_case("v") {
+                let Some(pasted) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+                    return;
+                };
+                let field = self.active_field;
+                let mut chars: Vec<char> = self.active_draft().chars().collect();
+                if self.draft_select_all {
+                    chars.clear();
+                    self.draft_cursor = 0;
+                }
+                self.draft_cursor = self.draft_cursor.min(chars.len());
+                let inserted: Vec<char> = pasted
+                    .chars()
+                    .filter(|character| *character != '\r' && *character != '\n')
+                    .collect();
+                let max_chars = match field {
+                    Field::Title => MAX_TASK_TITLE_CHARS,
+                    Field::Description => MAX_TASK_DESCRIPTION_CHARS,
+                    _ => usize::MAX,
+                };
+                if chars.len() + inserted.len() > max_chars {
+                    return;
+                }
+                for (offset, character) in inserted.iter().copied().enumerate() {
+                    chars.insert(self.draft_cursor + offset, character);
+                }
+                self.draft_cursor += inserted.len();
+                self.draft_select_all = false;
+                let value: String = chars.into_iter().collect();
+                match field {
+                    Field::Date => self.draft_date = value,
+                    Field::Time => self.draft_time = value,
+                    Field::Duration => self.draft_duration = value,
+                    Field::Profile => self.profile_name_draft = value,
+                    _ => return,
+                }
+                match field {
+                    Field::Date => {
+                        (self.draft_date, self.draft_cursor) = task_input::format_date_draft(
+                            &self.draft_date,
+                            self.draft_cursor,
+                            Local::now().date_naive(),
+                        );
+                    }
+                    Field::Time => {
+                        (self.draft_time, self.draft_cursor) =
+                            task_input::format_time_draft(&self.draft_time, self.draft_cursor);
+                    }
+                    Field::Duration => {
+                        (self.draft_duration, self.draft_cursor) =
+                            task_input::format_duration_draft(
+                                &self.draft_duration,
+                                self.draft_cursor,
+                            );
+                    }
+                    _ => {}
+                }
+                if field == Field::Profile {
+                    self.profile_error = None;
+                } else {
+                    self.editor_error = None;
+                }
+                return;
+            }
+        }
+        let field = self.active_field;
+        let target = match field {
+            Field::Title => &mut self.draft_title,
+            Field::Description => &mut self.draft_description,
+            Field::Date => &mut self.draft_date,
+            Field::Time => &mut self.draft_time,
+            Field::Duration => &mut self.draft_duration,
+            Field::Idle => return,
+            Field::Profile => &mut self.profile_name_draft,
+        };
+        let mut chars: Vec<char> = target.chars().collect();
+        let len = chars.len();
+        self.draft_cursor = self.draft_cursor.min(len);
+        if key == "left" {
+            if self.draft_select_all {
+                self.draft_cursor = 0;
+            } else {
+                self.draft_cursor = self.draft_cursor.saturating_sub(1);
+            }
+            self.draft_select_all = false;
+        } else if key == "right" {
+            if self.draft_select_all {
+                self.draft_cursor = len;
+            } else {
+                self.draft_cursor = (self.draft_cursor + 1).min(len);
+            }
+            self.draft_select_all = false;
+        } else if key == "home" {
+            self.draft_cursor = 0;
+            self.draft_select_all = false;
+        } else if key == "end" {
+            self.draft_cursor = len;
+            self.draft_select_all = false;
+        } else if key == "backspace" || key == "delete" {
+            if self.draft_select_all {
+                chars.clear();
+                self.draft_cursor = 0;
+            } else if key == "backspace" && self.draft_cursor > 0 {
+                let previous = self.draft_cursor - 1;
+                if field == Field::Date && chars.get(previous) == Some(&'/') && previous > 0 {
+                    self.draft_cursor = previous - 1;
+                    chars.remove(self.draft_cursor);
+                } else {
+                    self.draft_cursor = previous;
+                    chars.remove(self.draft_cursor);
+                }
+            } else if key == "delete" && self.draft_cursor < len {
+                if field == Field::Date
+                    && chars.get(self.draft_cursor) == Some(&'/')
+                    && self.draft_cursor + 1 < len
+                {
+                    chars.remove(self.draft_cursor + 1);
+                } else {
+                    chars.remove(self.draft_cursor);
+                }
+            }
+            self.draft_select_all = false;
+            *target = chars.into_iter().collect();
+        } else if let Some(character) = &event.keystroke.key_char {
+            if modifiers.control || modifiers.platform || modifiers.alt {
+                return;
+            }
+            let replacing_selection = self.draft_select_all;
+            let inserted: Vec<char> = character.chars().collect();
+            let max_chars = match field {
+                Field::Title => MAX_TASK_TITLE_CHARS,
+                Field::Description => MAX_TASK_DESCRIPTION_CHARS,
+                _ => usize::MAX,
+            };
+            let existing_date_separator = !replacing_selection
+                && field == Field::Date
+                && inserted.as_slice() == ['/']
+                && (chars.get(self.draft_cursor) == Some(&'/')
+                    || self.draft_cursor > 0 && chars.get(self.draft_cursor - 1) == Some(&'/'));
+            let resulting_len = if replacing_selection { 0 } else { chars.len() };
+            if existing_date_separator {
+                if chars.get(self.draft_cursor) == Some(&'/') {
+                    self.draft_cursor += 1;
+                }
+            } else if resulting_len + inserted.len() <= max_chars {
+                if replacing_selection {
+                    chars.clear();
+                    self.draft_cursor = 0;
+                }
+                for (offset, value) in inserted.iter().copied().enumerate() {
+                    chars.insert(self.draft_cursor + offset, value);
+                }
+                self.draft_cursor += inserted.len();
+                self.draft_select_all = false;
+                *target = chars.into_iter().collect();
+            } else {
+                return;
+            }
+        }
+        match field {
+            Field::Date => {
+                (self.draft_date, self.draft_cursor) = task_input::format_date_draft(
+                    &self.draft_date,
+                    self.draft_cursor,
+                    Local::now().date_naive(),
+                );
+            }
+            Field::Time => {
+                (self.draft_time, self.draft_cursor) =
+                    task_input::format_time_draft(&self.draft_time, self.draft_cursor);
+            }
+            Field::Duration => {
+                (self.draft_duration, self.draft_cursor) =
+                    task_input::format_duration_draft(&self.draft_duration, self.draft_cursor);
+            }
+            _ => {}
+        }
+        if field == Field::Date && self.date_picker_open {
+            if let Ok(date) = task_input::parse_date(&self.draft_date, Local::now().date_naive()) {
+                self.date_picker_month = first_of_month(date);
+            }
+        }
+        if field == Field::Profile {
+            self.profile_error = None;
+        } else {
+            self.editor_error = None;
+        }
+    }
+
+    fn active_draft(&self) -> &str {
+        match self.active_field {
+            Field::Title => &self.draft_title,
+            Field::Description => &self.draft_description,
+            Field::Date => &self.draft_date,
+            Field::Time => &self.draft_time,
+            Field::Duration => &self.draft_duration,
+            Field::Idle => "",
+            Field::Profile => &self.profile_name_draft,
+        }
+    }
+
+    fn select_active_draft(&mut self) {
+        self.draft_cursor = self.active_draft().chars().count();
+        self.draft_select_all = false;
+    }
+
+    fn set_theme_mode(&mut self, mode: preferences::ThemeMode, system_dark: bool) {
+        let mut prefs = preferences::Preferences {
+            profile_name: self.profile_name.clone(),
+            theme_mode: self.theme_mode,
+            dark: self.dark,
+            widget_corner: preference_from_widget_position(self.widget_position).into(),
+            widget_always_on_top: self.widget_always_on_top,
+        };
+        prefs.set_theme_mode(mode, system_dark);
+        if self.theme_mode != mode || self.dark != prefs.dark {
+            self.theme_mode = mode;
+            self.dark = prefs.dark;
+            self.persist_preferences();
+        }
+    }
+    fn set_theme(
+        &mut self,
+        mode: preferences::ThemeMode,
+        system_dark: bool,
+        _: &ClickEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_theme_mode(mode, system_dark);
+        cx.notify();
+    }
+    fn add(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.task_menu_open = None;
+        self.task_menu_position = None;
+        self.open_editor(None, window, cx);
+        cx.notify();
+    }
+    fn save(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_task(cx);
+        if self.editor_error.is_some() {
+            match self.active_field {
+                Field::Title => window.focus(&self.title_input.focus_handle(cx), cx),
+                Field::Description => window.focus(&self.description_input.focus_handle(cx), cx),
+                _ => self.focus.focus(window, cx),
+            }
+        }
+        cx.notify();
+    }
+    fn cancel(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.editor_open = false;
+        self.date_picker_open = false;
+        self.editor = None;
+        self.editor_error = None;
+        cx.notify();
+    }
+    fn toggle_settings(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(window, cx);
+    }
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open {
+            return;
+        }
+        self.task_menu_open = None;
+        self.task_menu_position = None;
+        let planner = cx.entity();
+        let overlay = cx.new(|cx| SettingsOverlay::new(planner, cx));
+        let overlay_focus = overlay.read(cx).focus.clone();
+        overlay_focus.focus(window, cx);
+        self.settings_overlay = Some(overlay);
+        self.settings_open = true;
+        cx.notify();
+    }
+
+    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_open = false;
+        self.settings_overlay = None;
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+    fn toggle_filters(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.filters_open = !self.filters_open;
+        cx.notify();
+    }
+    fn set_status_filter(
+        &mut self,
+        filter: TaskStatusFilter,
+        _: &ClickEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_status_filter(filter);
+        cx.notify();
+    }
+
+    fn apply_status_filter(&mut self, filter: TaskStatusFilter) {
+        self.task_status_filter = filter;
+        self.filters_open = false;
+        self.task_menu_open = None;
+        self.task_menu_position = None;
+        self.hovered_task = None;
+    }
+    fn set_space_filter(
+        &mut self,
+        filter: TaskSpaceFilter,
+        _: &ClickEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_space_filter(filter);
+        cx.notify();
+    }
+
+    fn apply_space_filter(&mut self, filter: TaskSpaceFilter) {
+        self.task_space_filter = filter;
+        self.filters_open = false;
+        self.task_menu_open = None;
+        self.task_menu_position = None;
+        self.hovered_task = None;
+    }
+    fn set_date_filter(
+        &mut self,
+        filter: TaskDateFilter,
+        _: &ClickEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_date_filter(filter);
+        cx.notify();
+    }
+
+    fn apply_date_filter(&mut self, filter: TaskDateFilter) {
+        self.task_date_filter = filter;
+        self.filters_open = false;
+        self.task_menu_open = None;
+        self.task_menu_position = None;
+        self.hovered_task = None;
+    }
+    fn toggle_space(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.draft_space = if self.draft_space == Space::Work {
+            Space::Personal
+        } else {
+            Space::Work
+        };
+        cx.notify();
+    }
+    fn set_widget_position(
+        &mut self,
+        position: WidgetPosition,
+        _: &ClickEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.widget_position != position {
+            self.widget_position = position;
+            self.persist_preferences();
+            cx.notify();
+        }
+    }
+    fn toggle_startup(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        {
+            let result = if self.startup_enabled {
+                startup::unregister()
+            } else {
+                startup::register()
+            };
+            match result {
+                Ok(()) => match startup::is_registered() {
+                    Ok(enabled) => {
+                        self.startup_enabled = enabled;
+                        self.startup_error = None;
+                    }
+                    Err(error) => self.startup_error = Some(error.to_string()),
+                },
+                Err(error) => self.startup_error = Some(error.to_string()),
+            }
+        }
+        cx.notify();
+    }
+    fn toggle_widget_always_on_top(
+        &mut self,
+        _: &ClickEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.widget_always_on_top = !self.widget_always_on_top;
+        #[cfg(windows)]
+        if self.widget_hwnd != 0 {
+            set_native_window_topmost(
+                self.widget_hwnd as *mut std::ffi::c_void,
+                self.widget_always_on_top,
+            );
+        }
+        self.persist_preferences();
+        cx.notify();
+    }
+    fn field(&mut self, field: Field, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.validate_field(self.active_field) {
+            return;
+        }
+        self.active_field = field;
+        self.date_picker_open = false;
+        if field == Field::Description {
+            self.draft_cursor = self.draft_description.chars().count();
+            self.draft_select_all = false;
+        } else {
+            self.select_active_draft();
+        }
+        if !matches!(field, Field::Title | Field::Description) {
+            self.focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn open_date_picker(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_field != Field::Date && !self.validate_field(self.active_field) {
+            return;
+        }
+        self.active_field = Field::Date;
+        let today = Local::now().date_naive();
+        self.date_picker_month = task_input::parse_date(&self.draft_date, today)
+            .map(first_of_month)
+            .unwrap_or_else(|_| first_of_month(today));
+        self.calendar_cursor = task_input::parse_date(&self.draft_date, today).unwrap_or(today);
+        self.date_picker_open = true;
+        self.select_active_draft();
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn select_calendar_date(
+        &mut self,
+        date: NaiveDate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.draft_date = date.format("%d/%m/%Y").to_string();
+        self.date_picker_month = first_of_month(date);
+        self.date_picker_open = false;
+        self.active_field = Field::Date;
+        self.draft_cursor = self.draft_date.chars().count();
+        self.draft_select_all = false;
+        self.editor_error = None;
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn move_calendar_cursor(&mut self, days: i64, cx: &mut Context<Self>) {
+        self.calendar_cursor += Duration::days(days);
+        self.date_picker_month = first_of_month(self.calendar_cursor);
+        cx.notify();
+    }
+
+    fn edit_profile(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.profile_name_draft = self.profile_name.clone();
+        self.profile_error = None;
+        self.active_field = Field::Profile;
+        self.draft_cursor = self.profile_name_draft.chars().count();
+        self.draft_select_all = false;
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+    fn toggle_done(
+        &mut self,
+        index: usize,
+        _: &ClickEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.task_menu_open = None;
+        self.task_menu_position = None;
+        self.toggle_task_done(index, self.task_status_filter == TaskStatusFilter::Open, cx);
+    }
+
+    fn toggle_task_done(&mut self, index: usize, animate_exit: bool, cx: &mut Context<Self>) {
+        if self.completing_tasks.remove(&index).is_some() {
+            if let Some(task) = self.tasks.get_mut(index) {
+                task.done = false;
+                self.persist_tasks();
+            }
+            cx.notify();
+            return;
+        }
+
+        let Some(task) = self.tasks.get_mut(index) else {
+            return;
+        };
+        if task.done {
+            task.done = false;
+            self.persist_tasks();
+            cx.notify();
+            return;
+        }
+
+        task.done = true;
+        self.persist_tasks();
+        let completion_id = self.next_completion_id;
+        self.next_completion_id = self.next_completion_id.wrapping_add(1);
+        self.completing_tasks.insert(
+            index,
+            CompletionAnimation {
+                id: completion_id,
+                phase: CompletionPhase::Checking,
+                remove_after: animate_exit,
+            },
+        );
+        self.schedule_completion_animation(index, completion_id, cx);
+        cx.notify();
+    }
+
+    fn schedule_completion_animation(
+        &self,
+        index: usize,
+        completion_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let check_delay = if self
+            .completing_tasks
+            .get(&index)
+            .is_some_and(|animation| animation.remove_after)
+        {
+            700
+        } else {
+            300
+        };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(StdDuration::from_millis(check_delay))
+                .await;
+            let mut start_exit = false;
+            let _ = this.update(cx, |planner, cx| {
+                let Some(animation) = planner.completing_tasks.get_mut(&index) else {
+                    return;
+                };
+                if animation.id != completion_id || animation.phase != CompletionPhase::Checking {
+                    return;
+                }
+                if animation.remove_after {
+                    animation.phase = CompletionPhase::Exiting;
+                    start_exit = true;
+                } else {
+                    planner.completing_tasks.remove(&index);
+                }
+                cx.notify();
+            });
+
+            if start_exit {
+                cx.background_executor()
+                    .timer(StdDuration::from_millis(220))
+                    .await;
+                let _ = this.update(cx, |planner, cx| {
+                    if planner
+                        .completing_tasks
+                        .get(&index)
+                        .is_some_and(|animation| {
+                            animation.id == completion_id
+                                && animation.phase == CompletionPhase::Exiting
+                        })
+                    {
+                        planner.completing_tasks.remove(&index);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+    fn remove_task(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.editor {
+            self.remove_task_at(index);
+        }
+        self.editor_open = false;
+        self.editor = None;
+        self.editor_error = None;
+        self.task_menu_open = None;
+        self.task_menu_position = None;
+        cx.notify();
+    }
+    fn edit_task(
+        &mut self,
+        index: usize,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.task_menu_open = None;
+        self.task_menu_position = None;
+        self.open_editor(Some(index), window, cx);
+        cx.notify();
+    }
+
+    fn toggle_task_menu(
+        &mut self,
+        index: usize,
+        event: &ClickEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.task_menu_open == Some(index) {
+            self.task_menu_open = None;
+            self.task_menu_position = None;
+        } else {
+            self.filters_open = false;
+            self.task_menu_open = Some(index);
+            self.task_menu_position = Some(event.position());
+        }
+        cx.notify();
+    }
+
+    fn delete_task_from_menu(
+        &mut self,
+        index: usize,
+        _: &ClickEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.remove_task_at(index);
+        self.task_menu_open = None;
+        self.task_menu_position = None;
+        cx.notify();
+    }
+
+    fn remove_task_at(&mut self, index: usize) {
+        if index >= self.tasks.len() {
+            return;
+        }
+        self.tasks.remove(index);
+        self.completing_tasks = self
+            .completing_tasks
+            .drain()
+            .filter_map(|(task_index, animation)| match task_index.cmp(&index) {
+                std::cmp::Ordering::Less => Some((task_index, animation)),
+                std::cmp::Ordering::Equal => None,
+                std::cmp::Ordering::Greater => Some((task_index - 1, animation)),
+            })
+            .collect();
+        self.persist_tasks();
+    }
+}
+
+impl Focusable for Planner {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for Planner {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let system_dark = matches!(
+            window.appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
+        if self.theme_mode == preferences::ThemeMode::System {
+            self.dark = self.theme_mode.resolve_dark(system_dark);
+        }
+        let dark = self.dark;
+        let width = window.bounds().size.width.to_f64() as f32;
+        let drawer = width < 760.;
+        let today = Local::now().date_naive();
+        let now = Local::now().format("%H:%M").to_string();
+        let bg = if dark { rgb(0x101214) } else { rgb(0xF5F6F7) };
+        let panel = if dark { rgb(0x1B1E22) } else { rgb(0xFFFFFF) };
+        let raised = if dark { rgb(0x24282D) } else { rgb(0xF0F1F3) };
+        let hover = if dark { rgb(0x2E3339) } else { rgb(0xE7E9EC) };
+        let border = if dark { rgb(0x383D44) } else { rgb(0xD9DDE2) };
+        let strong = if dark { rgb(0x545B65) } else { rgb(0xC8CDD4) };
+        let fg = if dark { rgb(0xECEEF1) } else { rgb(0x22252A) };
+        let muted = if dark { rgb(0xA5ABB4) } else { rgb(0x666D77) };
+        let disabled = if dark { rgb(0x747B84) } else { rgb(0x858B94) };
+        let cta = if dark { rgb(0xE3E6EA) } else { rgb(0xE2E5E9) };
+        let cta_text = if dark { rgb(0x17191C) } else { rgb(0x23262B) };
+        let cta_hover = if dark { rgb(0xF2F3F5) } else { rgb(0xD6DBE1) };
+        let cta_pressed = if dark { rgb(0xD6DBE1) } else { rgb(0xC8CDD4) };
+        let accent = cta;
+        let space_color = |_space: Space| strong;
+        let page_title = "Tarefas";
+        let current_minutes = now
+            .get(0..2)
+            .and_then(|h| h.parse::<u32>().ok())
+            .unwrap_or(0)
+            * 60
+            + now
+                .get(3..5)
+                .and_then(|m| m.parse::<u32>().ok())
+                .unwrap_or(0);
+        let mut upcoming: Vec<(usize, Task)> = self
+            .tasks
+            .iter()
+            .enumerate()
+            .filter(|(index, task)| {
+                let status_matches = match self.task_status_filter {
+                    TaskStatusFilter::All => true,
+                    TaskStatusFilter::Open => {
+                        !task.done || self.completing_tasks.contains_key(index)
+                    }
+                    TaskStatusFilter::Done => task.done,
+                };
+                let space_matches = match self.task_space_filter {
+                    TaskSpaceFilter::All => true,
+                    TaskSpaceFilter::Work => task.space == Space::Work,
+                    TaskSpaceFilter::Personal => task.space == Space::Personal,
+                };
+                let date_matches = match self.task_date_filter {
+                    TaskDateFilter::All => true,
+                    TaskDateFilter::Today => task.date == Some(today),
+                    TaskDateFilter::Upcoming => task.date.is_none_or(|date| {
+                        date > today
+                            || (date == today
+                                && time_minutes(&task.time) + u32::from(task.duration)
+                                    > current_minutes)
+                    }),
+                };
+                status_matches && space_matches && date_matches
+            })
+            .map(|(i, task)| (i, task.clone()))
+            .collect();
+        upcoming.sort_by(|a, b| {
+            task_group_rank(&a.1, today, self.completing_tasks.contains_key(&a.0))
+                .cmp(&task_group_rank(
+                    &b.1,
+                    today,
+                    self.completing_tasks.contains_key(&b.0),
+                ))
+                .then(a.1.date.cmp(&b.1.date))
+                .then(a.1.time.cmp(&b.1.time))
+        });
+        let next_index = upcoming.iter().position(|(_, task)| {
+            !task.done
+                && task.date.is_some_and(|date| {
+                    date > today || (date == today && time_minutes(&task.time) >= current_minutes)
+                })
+        });
+        let rows = upcoming
+            .iter()
+            .enumerate()
+            .map(|(position, (index, task))| {
+                let idx = *index;
+                let completion = self.completing_tasks.get(&idx).copied();
+                let checking = completion
+                    .is_some_and(|animation| animation.phase == CompletionPhase::Checking);
+                let exiting =
+                    completion.is_some_and(|animation| animation.phase == CompletionPhase::Exiting);
+                let is_next = next_index == Some(position);
+                let starts = time_minutes(&task.time);
+                let is_now = !task.done
+                    && task.date == Some(today)
+                    && starts <= current_minutes
+                    && current_minutes < starts + u32::from(task.duration);
+                let title_color = if task.done { disabled } else { fg };
+                let task_hovered = self.hovered_task == Some(idx);
+                let card_background = if is_next {
+                    if dark { rgb(0x26302A) } else { rgb(0xEDF4EF) }
+                } else {
+                    panel
+                };
+                let card_hover_background = hover;
+                let next_border = if dark { rgb(0x50695A) } else { rgb(0xB9CCBF) };
+                let next_accent = if dark { rgb(0x9DD1AF) } else { rgb(0x39734C) };
+                let category = if task.space == Space::Personal {
+                    "PESSOAL"
+                } else {
+                    "TRABALHO"
+                };
+                let status = if task.done {
+                    ""
+                } else if is_now {
+                    "AGORA"
+                } else if is_next {
+                    "A SEGUIR"
+                } else {
+                    ""
+                };
+                let group_name = task_group_name(task, today, completion.is_some());
+                let new_group = position == 0
+                    || task_group_name(
+                        &upcoming[position - 1].1,
+                        today,
+                        self.completing_tasks
+                            .contains_key(&upcoming[position - 1].0),
+                    ) != group_name;
+                let hover_planner = cx.entity();
+                let row_height = (f32::from(task.duration.min(240)) * 1.25).max(60.)
+                    + if task.description.is_empty() { 0. } else { 34. };
+                let stop_hover_updates = exiting;
+                let row = div()
+                    .id(SharedString::from(format!("task-row-{idx}")))
+                    .h(px(row_height))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, event, window, cx| {
+                        this.toggle_done(idx, event, window, cx);
+                    }))
+                    .on_hover(move |hovered, _, cx| {
+                        if !stop_hover_updates {
+                            let _ = hover_planner.update(cx, |planner, cx| {
+                                planner.set_task_hovered(idx, *hovered, cx);
+                            });
+                        }
+                    })
+                    .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
+                    .flex()
+                    .items_center()
+                    .when(exiting, |row| row.overflow_hidden())
+                    .child(
+                        div()
+                            .w(px(64.))
+                            .text_align(TextAlign::Right)
+                            .pr(px(16.))
+                            .text_color(muted)
+                            .text_size(px(12.))
+                            .child(match task.date {
+                                Some(date) => format!("{}\n{}", date_label_for(date), task.time),
+                                None => format!("Sem data\n{}", task.time),
+                            }),
+                    )
+                    .child(div().w(px(1.)).h_full().bg(border).relative().child(
+                        if is_next || is_now {
+                            div()
+                                .absolute()
+                                .top(px(34.))
+                                .left(px(-4.))
+                                .size(px(9.))
+                                .rounded_full()
+                                .bg(if is_next { next_accent } else { cta })
+                        } else {
+                            div()
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .id(SharedString::from(format!("task-card-{idx}")))
+                            .cursor_pointer()
+                            .ml(px(14.))
+                            .mr(px(3.))
+                            .px(px(15.))
+                            .py(px(12.))
+                            .rounded(px(10.))
+                            .bg(if task_hovered {
+                                card_hover_background
+                            } else {
+                                card_background
+                            })
+                            .border_1()
+                            .border_color(if task_hovered {
+                                strong
+                            } else if is_next {
+                                next_border
+                            } else {
+                                panel
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(12.))
+                                    .child(
+                                        div()
+                                            .w(px(3.))
+                                            .h(px(38.))
+                                            .rounded_full()
+                                            .bg(space_color(task.space)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .flex_col()
+                                            .gap(px(5.))
+                                            .child(
+                                                div().w_full().child(
+                                                    text(task.title.clone())
+                                                        .text_color(title_color)
+                                                        .text_size(px(14.))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .truncate(),
+                                                ),
+                                            )
+                                            .children((!task.description.is_empty()).then(|| {
+                                                text(task.description.clone())
+                                                    .w_full()
+                                                    .text_color(disabled)
+                                                    .text_size(px(12.))
+                                                    .line_clamp(2)
+                                            }))
+                                            .child(
+                                                text(category)
+                                                    .text_color(disabled)
+                                                    .text_size(px(11.))
+                                                    .font_weight(FontWeight::BOLD),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(12.))
+                                    .child(
+                                        text(status)
+                                            .text_color(if is_next { next_accent } else { accent })
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::BOLD),
+                                    )
+                                    .child(task_checkbox(
+                                        SharedString::from(format!("check-{idx}")),
+                                        task.done,
+                                        checking,
+                                        px(22.),
+                                        panel,
+                                        hover,
+                                        border,
+                                        strong,
+                                        cta,
+                                        cta_text,
+                                        fg,
+                                        task_hovered,
+                                    ))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("edit-{idx}")))
+                                            .cursor_pointer()
+                                            .text_color(muted)
+                                            .text_size(px(16.))
+                                            .on_click(cx.listener(move |this, e, w, cx| {
+                                                this.toggle_task_menu(idx, e, w, cx);
+                                                cx.stop_propagation();
+                                            }))
+                                            .child("···"),
+                                    ),
+                            ),
+                    )
+                    .with_animation(
+                        SharedString::from(format!("task-zoom-out-{idx}-{exiting}")),
+                        Animation::new(StdDuration::from_millis(220)).with_easing(ease_in_out),
+                        move |element, progress| {
+                            if exiting {
+                                element
+                                    .opacity(1. - progress)
+                                    .w(relative(1. - progress * 0.08))
+                                    .h(px(row_height * (1. - progress)))
+                            } else {
+                                element
+                            }
+                        },
+                    );
+                if new_group {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            text(group_name)
+                                .text_color(muted)
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::BOLD),
+                        )
+                        .child(row)
+                        .into_any_element()
+                } else {
+                    row.into_any_element()
+                }
+            });
+
+        let date_picker = if self.date_picker_open {
+            let month = first_of_month(self.date_picker_month);
+            let selected_date = task_input::parse_date(&self.draft_date, today).ok();
+            let offset = month.weekday().num_days_from_monday() as i64;
+            let calendar_days =
+                (0..42).map(|index| month - Duration::days(offset) + Duration::days(index));
+            let cells = calendar_days.map(|date| {
+                let in_month = date.month() == month.month();
+                let selected = selected_date == Some(date);
+                let cursor = self.calendar_cursor == date;
+                div()
+                    .id(SharedString::from(format!(
+                        "calendar-day-{}",
+                        date.format("%Y%m%d")
+                    )))
+                    .tab_index(0)
+                    .size(px(34.))
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(if selected || cursor {
+                        strong
+                    } else {
+                        rgb(0x00000000)
+                    })
+                    .bg(if selected { raised } else { rgb(0x00000000) })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(if in_month { fg } else { disabled })
+                    .text_size(px(12.))
+                    .font_weight(if date == today || selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .hover(move |style| style.bg(hover))
+                    .focus(move |style| style.border_1().border_color(strong))
+                    .on_click(
+                        cx.listener(move |this, _, w, cx| this.select_calendar_date(date, w, cx)),
+                    )
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        if event.is_held {
+                            return;
+                        }
+                        match event.keystroke.key.as_str() {
+                            "enter" | "space" | " " => {
+                                this.select_calendar_date(this.calendar_cursor, window, cx);
+                            }
+                            "left" | "arrowleft" => this.move_calendar_cursor(-1, cx),
+                            "right" | "arrowright" => this.move_calendar_cursor(1, cx),
+                            "up" | "arrowup" => this.move_calendar_cursor(-7, cx),
+                            "down" | "arrowdown" => this.move_calendar_cursor(7, cx),
+                            _ => return,
+                        }
+                        cx.stop_propagation();
+                    }))
+                    .child(date.day().to_string())
+            });
+            Some(
+                div()
+                    .id("task-date-calendar")
+                    .w(px(286.))
+                    .absolute()
+                    .top(px(294.))
+                    .left(px(24.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(border)
+                    .bg(panel)
+                    .p(px(10.))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap(px(7.))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.date_picker_open = false;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .child(
+                                        div()
+                                            .id("calendar-previous-month")
+                                            .tab_index(0)
+                                            .size(px(28.))
+                                            .rounded(px(6.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(fg)
+                                            .hover(move |style| style.bg(hover))
+                                            .focus(move |style| {
+                                                style.border_1().border_color(strong)
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.date_picker_month =
+                                                    shift_month(this.date_picker_month, -1);
+                                                cx.notify();
+                                            }))
+                                            .on_key_down(cx.listener(
+                                                |this, event: &KeyDownEvent, _, cx| {
+                                                    if !event.is_held
+                                                        && matches!(
+                                                            event.keystroke.key.as_str(),
+                                                            "enter" | "space" | " "
+                                                        )
+                                                    {
+                                                        this.date_picker_month =
+                                                            shift_month(this.date_picker_month, -1);
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            ))
+                                            .child(
+                                                icons::icon(icons::Icon::ChevronLeft, px(15.))
+                                                    .text_color(fg),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("calendar-next-month")
+                                            .tab_index(0)
+                                            .size(px(28.))
+                                            .rounded(px(6.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(fg)
+                                            .hover(move |style| style.bg(hover))
+                                            .focus(move |style| {
+                                                style.border_1().border_color(strong)
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.date_picker_month =
+                                                    shift_month(this.date_picker_month, 1);
+                                                cx.notify();
+                                            }))
+                                            .on_key_down(cx.listener(
+                                                |this, event: &KeyDownEvent, _, cx| {
+                                                    if !event.is_held
+                                                        && matches!(
+                                                            event.keystroke.key.as_str(),
+                                                            "enter" | "space" | " "
+                                                        )
+                                                    {
+                                                        this.date_picker_month =
+                                                            shift_month(this.date_picker_month, 1);
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            ))
+                                            .child(
+                                                icons::icon(icons::Icon::ChevronRight, px(15.))
+                                                    .text_color(fg),
+                                            ),
+                                    )
+                                    .child(
+                                        text(format!("{} {}", month_pt(month), month.year()))
+                                            .ml(px(5.))
+                                            .text_color(fg)
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::SEMIBOLD),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("calendar-today")
+                                    .tab_index(0)
+                                    .cursor_pointer()
+                                    .rounded(px(6.))
+                                    .px(px(8.))
+                                    .py(px(5.))
+                                    .text_color(fg)
+                                    .text_size(px(11.))
+                                    .hover(move |style| style.bg(hover))
+                                    .focus(move |style| style.border_1().border_color(strong))
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        this.select_calendar_date(today, w, cx)
+                                    }))
+                                    .on_key_down(cx.listener(
+                                        move |this, event: &KeyDownEvent, w, cx| {
+                                            if !event.is_held
+                                                && matches!(
+                                                    event.keystroke.key.as_str(),
+                                                    "enter" | "space" | " "
+                                                )
+                                            {
+                                                this.select_calendar_date(today, w, cx);
+                                            }
+                                        },
+                                    ))
+                                    .child("Hoje"),
+                            ),
+                    )
+                    .child(div().flex().gap(px(2.)).children(
+                        ["SEG", "TER", "QUA", "QUI", "SEX", "SÁB", "DOM"].map(|day| {
+                            div()
+                                .size(px(34.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(muted)
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(day)
+                        }),
+                    ))
+                    .child(div().flex().flex_wrap().gap(px(2.)).children(cells)),
+            )
+        } else {
+            None
+        };
+        let date_picker = date_picker
+            .map(|picker| picker.into_any_element())
+            .unwrap_or_else(|| div().into_any_element());
+
+        let content = div()
+            .id("tasks-content")
+            .flex_1()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .px(px(if drawer { 18. } else { 32. }))
+            .py(px(30.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        text(page_title)
+                            .text_color(fg)
+                            .text_size(px(28.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .window_control_area(WindowControlArea::Drag),
+                    )
+                    .child(
+                        div()
+                            .id("tasks-header-drag-region")
+                            .flex_1()
+                            .min_w(px(12.))
+                            .h(px(40.))
+                            .window_control_area(WindowControlArea::Drag),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(9.))
+                            .child(
+                                div().id("task-filter-anchor").relative().child(
+                                    div()
+                                        .id("task-filter-toggle")
+                                        .tab_index(0)
+                                        .cursor_pointer()
+                                        .size(px(40.))
+                                        .rounded(px(10.))
+                                        .border_1()
+                                        .border_color(border)
+                                        .bg(panel)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_color(fg)
+                                        .hover(move |style| style.bg(hover))
+                                        .focus(move |style| style.border_1().border_color(strong))
+                                        .on_click(cx.listener(|this, e, w, cx| {
+                                            this.toggle_filters(e, w, cx)
+                                        }))
+                                        .on_key_down(cx.listener(
+                                            |this, event: &KeyDownEvent, _, cx| {
+                                                if !event.is_held
+                                                    && matches!(
+                                                        event.keystroke.key.as_str(),
+                                                        "enter" | "space" | " "
+                                                    )
+                                                {
+                                                    this.filters_open = !this.filters_open;
+                                                    cx.notify();
+                                                }
+                                            },
+                                        ))
+                                        .child(
+                                            icons::icon(icons::Icon::ListFilter, px(17.))
+                                                .text_color(fg),
+                                        ),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .id("add-top")
+                                    .tab_index(0)
+                                    .cursor_pointer()
+                                    .size(px(40.))
+                                    .rounded(px(10.))
+                                    .bg(cta)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(cta_text)
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_size(px(20.))
+                                    .hover(move |style| style.bg(cta_hover))
+                                    .active(move |style| style.bg(cta_pressed))
+                                    .focus(move |style| style.border_1().border_color(strong))
+                                    .on_click(cx.listener(|this, e, w, cx| this.add(e, w, cx)))
+                                    .child("+"),
+                            ),
+                    ),
+            )
+            .children(self.persistence_error.as_ref().map(|error| {
+                div()
+                    .id("task-storage-warning")
+                    .rounded(px(8.))
+                    .bg(if dark { rgb(0x39291B) } else { rgb(0xFFF0D6) })
+                    .px(px(12.))
+                    .py(px(9.))
+                    .child(
+                        text(error.clone())
+                            .text_color(if dark { rgb(0xF0B56F) } else { rgb(0x80521E) })
+                            .text_size(px(12.)),
+                    )
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .rounded(px(13.))
+                    .border_1()
+                    .border_color(border)
+                    .bg(panel)
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(if upcoming.is_empty() {
+                        div()
+                            .id("agenda-empty-state")
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(10.))
+                            .child(
+                                text("Nenhuma tarefa encontrada")
+                                    .text_color(fg)
+                                    .text_size(px(20.))
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .child(
+                                text("Ajuste os filtros ou crie uma tarefa.")
+                                    .text_color(muted)
+                                    .text_size(px(13.)),
+                            )
+                            .child(
+                                div()
+                                    .id("empty-add")
+                                    .cursor_pointer()
+                                    .px(px(14.))
+                                    .py(px(9.))
+                                    .rounded(px(8.))
+                                    .bg(cta)
+                                    .text_color(cta_text)
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .hover(move |style| style.bg(cta_hover))
+                                    .active(move |style| style.bg(cta_pressed))
+                                    .on_click(cx.listener(|this, e, w, cx| this.add(e, w, cx)))
+                                    .child("Adicionar tarefa"),
+                            )
+                    } else {
+                        div().id("agenda-list").flex_1().overflow_y_scroll().child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .px(px(15.))
+                                .py(px(8.))
+                                .children(rows),
+                        )
+                    }),
+            );
+
+        let filter_popover = if self.filters_open {
+            Some(
+                div()
+                    .id("task-filter-popover")
+                    .absolute()
+                    .top(px(112.))
+                    .right(px(if drawer { 67. } else { 81. }))
+                    .w(px(256.))
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(border)
+                    .bg(panel)
+                    .shadow_lg()
+                    .p(px(12.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        filter_section("Status", raised, fg)
+                            .child(filter_option(
+                                "status-all",
+                                "Todas",
+                                self.task_status_filter == TaskStatusFilter::All,
+                                raised,
+                                hover,
+                                border,
+                                fg,
+                                cx.listener(|this, e, w, cx| {
+                                    this.set_status_filter(TaskStatusFilter::All, e, w, cx)
+                                }),
+                                cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                    if !event.is_held
+                                        && matches!(
+                                            event.keystroke.key.as_str(),
+                                            "enter" | "space" | " "
+                                        )
+                                    {
+                                        this.apply_status_filter(TaskStatusFilter::All);
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
+                            .child(filter_option(
+                                "status-open",
+                                "A fazer",
+                                self.task_status_filter == TaskStatusFilter::Open,
+                                raised,
+                                hover,
+                                border,
+                                fg,
+                                cx.listener(|this, e, w, cx| {
+                                    this.set_status_filter(TaskStatusFilter::Open, e, w, cx)
+                                }),
+                                cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                    if !event.is_held
+                                        && matches!(
+                                            event.keystroke.key.as_str(),
+                                            "enter" | "space" | " "
+                                        )
+                                    {
+                                        this.apply_status_filter(TaskStatusFilter::Open);
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
+                            .child(filter_option(
+                                "status-done",
+                                "Concluídas",
+                                self.task_status_filter == TaskStatusFilter::Done,
+                                raised,
+                                hover,
+                                border,
+                                fg,
+                                cx.listener(|this, e, w, cx| {
+                                    this.set_status_filter(TaskStatusFilter::Done, e, w, cx)
+                                }),
+                                cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                    if !event.is_held
+                                        && matches!(
+                                            event.keystroke.key.as_str(),
+                                            "enter" | "space" | " "
+                                        )
+                                    {
+                                        this.apply_status_filter(TaskStatusFilter::Done);
+                                        cx.notify();
+                                    }
+                                }),
+                            )),
+                    )
+                    .child(
+                        filter_section("Espaço", raised, fg)
+                            .child(filter_option(
+                                "space-all",
+                                "Todos os espaços",
+                                self.task_space_filter == TaskSpaceFilter::All,
+                                raised,
+                                hover,
+                                border,
+                                fg,
+                                cx.listener(|this, e, w, cx| {
+                                    this.set_space_filter(TaskSpaceFilter::All, e, w, cx)
+                                }),
+                                cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                    if !event.is_held
+                                        && matches!(
+                                            event.keystroke.key.as_str(),
+                                            "enter" | "space" | " "
+                                        )
+                                    {
+                                        this.apply_space_filter(TaskSpaceFilter::All);
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
+                            .child(filter_option(
+                                "space-work",
+                                "Trabalho",
+                                self.task_space_filter == TaskSpaceFilter::Work,
+                                raised,
+                                hover,
+                                border,
+                                fg,
+                                cx.listener(|this, e, w, cx| {
+                                    this.set_space_filter(TaskSpaceFilter::Work, e, w, cx)
+                                }),
+                                cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                    if !event.is_held
+                                        && matches!(
+                                            event.keystroke.key.as_str(),
+                                            "enter" | "space" | " "
+                                        )
+                                    {
+                                        this.apply_space_filter(TaskSpaceFilter::Work);
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
+                            .child(filter_option(
+                                "space-personal",
+                                "Pessoal",
+                                self.task_space_filter == TaskSpaceFilter::Personal,
+                                raised,
+                                hover,
+                                border,
+                                fg,
+                                cx.listener(|this, e, w, cx| {
+                                    this.set_space_filter(TaskSpaceFilter::Personal, e, w, cx)
+                                }),
+                                cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                    if !event.is_held
+                                        && matches!(
+                                            event.keystroke.key.as_str(),
+                                            "enter" | "space" | " "
+                                        )
+                                    {
+                                        this.apply_space_filter(TaskSpaceFilter::Personal);
+                                        cx.notify();
+                                    }
+                                }),
+                            )),
+                    )
+                    .child(
+                        filter_section("Data", raised, fg)
+                            .child(filter_option(
+                                "date-upcoming",
+                                "Atuais e futuras",
+                                self.task_date_filter == TaskDateFilter::Upcoming,
+                                raised,
+                                hover,
+                                border,
+                                fg,
+                                cx.listener(|this, e, w, cx| {
+                                    this.set_date_filter(TaskDateFilter::Upcoming, e, w, cx)
+                                }),
+                                cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                    if !event.is_held
+                                        && matches!(
+                                            event.keystroke.key.as_str(),
+                                            "enter" | "space" | " "
+                                        )
+                                    {
+                                        this.apply_date_filter(TaskDateFilter::Upcoming);
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
+                            .child(filter_option(
+                                "date-all",
+                                "Qualquer data",
+                                self.task_date_filter == TaskDateFilter::All,
+                                raised,
+                                hover,
+                                border,
+                                fg,
+                                cx.listener(|this, e, w, cx| {
+                                    this.set_date_filter(TaskDateFilter::All, e, w, cx)
+                                }),
+                                cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                    if !event.is_held
+                                        && matches!(
+                                            event.keystroke.key.as_str(),
+                                            "enter" | "space" | " "
+                                        )
+                                    {
+                                        this.apply_date_filter(TaskDateFilter::All);
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
+                            .child(filter_option(
+                                "date-today",
+                                "Hoje",
+                                self.task_date_filter == TaskDateFilter::Today,
+                                raised,
+                                hover,
+                                border,
+                                fg,
+                                cx.listener(|this, e, w, cx| {
+                                    this.set_date_filter(TaskDateFilter::Today, e, w, cx)
+                                }),
+                                cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                    if !event.is_held
+                                        && matches!(
+                                            event.keystroke.key.as_str(),
+                                            "enter" | "space" | " "
+                                        )
+                                    {
+                                        this.apply_date_filter(TaskDateFilter::Today);
+                                        cx.notify();
+                                    }
+                                }),
+                            )),
+                    ),
+            )
+        } else {
+            None
+        };
+
+        let maximized = window.is_maximized();
+        let settings_click =
+            cx.listener(|this, event, window, cx| this.toggle_settings(event, window, cx));
+        let minimize_click = cx.listener(|this, _, window, cx| {
+            this.window_control(WindowControlAction::Minimize, window, cx)
+        });
+        let maximize_click = cx.listener(|this, _, window, cx| {
+            this.window_control(WindowControlAction::Maximize, window, cx)
+        });
+        let close_click = cx.listener(|this, _, window, cx| {
+            this.window_control(WindowControlAction::Close, window, cx)
+        });
+        let planner = cx.entity();
+        let keyboard_action = move |action, window: &mut Window, cx: &mut App| {
+            let _ = planner.update(cx, |this, cx| match action {
+                titlebar::TitlebarKeyboardAction::Settings => this.open_settings(window, cx),
+                titlebar::TitlebarKeyboardAction::Minimize => {
+                    this.window_control(WindowControlAction::Minimize, window, cx)
+                }
+                titlebar::TitlebarKeyboardAction::ToggleMaximize => {
+                    this.window_control(WindowControlAction::Maximize, window, cx)
+                }
+                titlebar::TitlebarKeyboardAction::Close => {
+                    this.window_control(WindowControlAction::Close, window, cx)
+                }
+            });
+        };
+        let titlebar = titlebar::titlebar(
+            maximized,
+            dark,
+            settings_click,
+            minimize_click,
+            maximize_click,
+            close_click,
+            keyboard_action,
+        );
+        let mut root = div()
+            .size_full()
+            .bg(bg)
+            .text_color(fg)
+            .font_family("Inter")
+            .flex()
+            .flex_col()
+            .relative()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event, _, cx| {
+                if !this.settings_open {
+                    this.edit_key(event, cx);
+                    cx.notify();
+                }
+            }));
+        root = root.child(titlebar);
+        root = root.child(content);
+        if let Some(filter_popover) = filter_popover {
+            root = root.child(filter_popover);
+        }
+        if self.editor_open {
+            root = root.child(editor_panel(
+                date_picker,
+                self.date_picker_open,
+                dark,
+                panel,
+                raised,
+                border,
+                strong,
+                fg,
+                muted,
+                accent,
+                self.description_input.read(cx).as_str(),
+                self.title_input.downgrade(),
+                self.description_input.downgrade(),
+                &self.draft_date,
+                &self.draft_time,
+                &self.draft_duration,
+                self.editor_error.as_deref(),
+                self.draft_space,
+                self.active_field,
+                self.draft_cursor,
+                self.draft_select_all,
+                self.editor.is_some(),
+                cx.listener(|this, e, w, cx| this.field(Field::Title, e, w, cx)),
+                cx.listener(|this, e, w, cx| this.field(Field::Description, e, w, cx)),
+                cx.listener(|this, e, w, cx| this.open_date_picker(e, w, cx)),
+                cx.listener(|this, _, _, cx| {
+                    this.validate_field(Field::Date);
+                    cx.notify();
+                }),
+                cx.listener(|this, e, w, cx| this.field(Field::Time, e, w, cx)),
+                cx.listener(|this, _, _, cx| {
+                    this.validate_field(Field::Time);
+                    cx.notify();
+                }),
+                cx.listener(|this, e, w, cx| this.field(Field::Duration, e, w, cx)),
+                cx.listener(|this, _, _, cx| {
+                    this.validate_field(Field::Duration);
+                    cx.notify();
+                }),
+                cx.listener(|this, e, w, cx| this.toggle_space(e, w, cx)),
+                cx.listener(|this, e, w, cx| this.save(e, w, cx)),
+                cx.listener(|this, e, w, cx| this.cancel(e, w, cx)),
+                cx.listener(|this, e, w, cx| this.remove_task(e, w, cx)),
+            ));
+        }
+        if let Some(settings_overlay) = self.settings_overlay.clone() {
+            root = root.child(settings_overlay);
+        }
+        let task_action_menu = self
+            .task_menu_open
+            .filter(|index| *index < self.tasks.len() && !self.editor_open && !self.settings_open)
+            .zip(self.task_menu_position)
+            .map(|(index, position)| {
+                let edit = cx.listener(move |this, event, window, cx| {
+                    this.edit_task(index, event, window, cx);
+                    cx.stop_propagation();
+                });
+                let delete = cx.listener(move |this, event, window, cx| {
+                    this.delete_task_from_menu(index, event, window, cx);
+                    cx.stop_propagation();
+                });
+                let close_menu = cx.listener(|this, _, _, cx| {
+                    this.task_menu_open = None;
+                    this.task_menu_position = None;
+                    cx.notify();
+                });
+                let menu_width = px(132.);
+                let menu_height = px(70.);
+                let window_bounds = window.bounds().size;
+                let left = (position.x - menu_width)
+                    .max(px(8.))
+                    .min((window_bounds.width - menu_width - px(8.)).max(px(8.)));
+                let top = if position.y + menu_height + px(8.) <= window_bounds.height {
+                    position.y + px(4.)
+                } else {
+                    (position.y - menu_height).max(px(8.))
+                };
+                let danger = if dark { rgb(0xF1A194) } else { rgb(0xA43D2B) };
+                let danger_hover = if dark { rgb(0x39231F) } else { rgb(0xFCEAE6) };
+                div()
+                    .id(SharedString::from(format!("task-menu-{index}")))
+                    .absolute()
+                    .left(left)
+                    .top(top)
+                    .w(menu_width)
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(border)
+                    .bg(raised)
+                    .shadow_lg()
+                    .p(px(5.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down_out(close_menu)
+                    .child(task_menu_option("Editar", fg, hover, edit))
+                    .child(task_menu_option("Excluir", danger, danger_hover, delete))
+            });
+        if let Some(task_action_menu) = task_action_menu {
+            root = root.child(task_action_menu);
+        }
+        root
+    }
+}
+
+struct SettingsOverlay {
+    planner: Entity<Planner>,
+    focus: FocusHandle,
+    section: SettingsSection,
+    _subscription: Subscription,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsSection {
+    Profile,
+    Appearance,
+    Widget,
+    System,
+}
+
+impl SettingsOverlay {
+    fn new(planner: Entity<Planner>, cx: &mut Context<Self>) -> Self {
+        let _subscription = cx.observe(&planner, |_, _, cx| cx.notify());
+        Self {
+            planner,
+            focus: cx.focus_handle(),
+            section: SettingsSection::Profile,
+            _subscription,
+        }
+    }
+
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.planner.update(cx, |planner, cx| {
+            planner.close_settings(window, cx);
+        });
+    }
+}
+
+impl Focusable for SettingsOverlay {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for SettingsOverlay {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let planner = self.planner.read(cx);
+        let dark = planner.dark;
+        let startup_enabled = planner.startup_enabled;
+        let startup_error = planner.startup_error.clone();
+        let preferences_error = planner.preferences_error.clone();
+        let profile_error = planner.profile_error.clone();
+        let profile_name = planner.profile_name_draft.clone();
+        let profile_is_active = planner.active_field == Field::Profile;
+        let theme_mode = planner.theme_mode;
+        let corner = planner.widget_position;
+        let widget_always_on_top = planner.widget_always_on_top;
+        let panel = if dark { rgb(0x1B1E22) } else { rgb(0xFFFFFF) };
+        let raised = if dark { rgb(0x24282D) } else { rgb(0xF0F1F3) };
+        let hover = if dark { rgb(0x2E3339) } else { rgb(0xE7E9EC) };
+        let border = if dark { rgb(0x383D44) } else { rgb(0xD9DDE2) };
+        let strong = if dark { rgb(0xC8CDD4) } else { rgb(0xC8CDD4) };
+        let fg = if dark { rgb(0xECEEF1) } else { rgb(0x22252A) };
+        let muted = if dark { rgb(0xA5ABB4) } else { rgb(0x666D77) };
+        let cta = if dark { rgb(0xE3E6EA) } else { rgb(0xE2E5E9) };
+        let cta_text = if dark { rgb(0x17191C) } else { rgb(0x23262B) };
+        let cta_hover = if dark { rgb(0xF2F3F5) } else { rgb(0xD6DBE1) };
+        let cta_pressed = if dark { rgb(0xD6DBE1) } else { rgb(0xC8CDD4) };
+        let narrow_settings = window.bounds().size.width < px(560.);
+        let header_left = if narrow_settings { px(20.) } else { px(70.) };
+        let body_gutter = if narrow_settings { px(12.) } else { px(35.) };
+        let content_inset = if narrow_settings { px(0.) } else { px(11.) };
+
+        let profile_entity = self.planner.clone();
+        let profile_focus = self.focus.clone();
+        let profile_click = move |event: &ClickEvent, window: &mut Window, cx: &mut App| {
+            let _ = profile_entity.update(cx, |planner, cx| {
+                planner.edit_profile(event, window, cx);
+            });
+            profile_focus.focus(window, cx);
+        };
+        let profile_blur_entity = self.planner.clone();
+        let profile_blur = move |_: &MouseDownEvent, _: &mut Window, cx: &mut App| {
+            let _ = profile_blur_entity.update(cx, |planner, cx| {
+                planner.save_profile();
+                cx.notify();
+            });
+        };
+        let profile_save_entity = self.planner.clone();
+        let profile_save = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+            let _ = profile_save_entity.update(cx, |planner, cx| {
+                planner.save_profile();
+                cx.notify();
+            });
+        };
+
+        let theme_system_entity = self.planner.clone();
+        let theme_light_entity = self.planner.clone();
+        let theme_dark_entity = self.planner.clone();
+        let corner_top_left = self.planner.clone();
+        let corner_top_right = self.planner.clone();
+        let corner_bottom_left = self.planner.clone();
+        let corner_bottom_right = self.planner.clone();
+        let startup_entity = self.planner.clone();
+        let always_on_top_entity = self.planner.clone();
+        let close_entity = self.planner.clone();
+
+        let settings_content = div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(settings_section_page(
+                self.section == SettingsSection::Profile,
+                settings_card(
+                    "Perfil",
+                    "Edite seu nome de perfil.",
+                    panel,
+                    border,
+                    fg,
+                    muted,
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .id("profile-name-input")
+                                .tab_index(0)
+                                .cursor_text()
+                                .flex_1()
+                                .h(px(42.))
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(if profile_is_active { strong } else { border })
+                                .bg(raised)
+                                .px(px(12.))
+                                .flex()
+                                .items_center()
+                                .text_color(if profile_name.is_empty() { muted } else { fg })
+                                .text_size(px(13.))
+                                .on_click(profile_click)
+                                .on_mouse_down_out(profile_blur)
+                                .child(if profile_name.is_empty() {
+                                    "Nome do perfil".to_string()
+                                } else {
+                                    profile_name
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("profile-name-save")
+                                .tab_index(0)
+                                .cursor_pointer()
+                                .px(px(14.))
+                                .h(px(42.))
+                                .rounded(px(8.))
+                                .bg(cta)
+                                .flex()
+                                .items_center()
+                                .text_color(cta_text)
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::BOLD)
+                                .hover(move |style| style.bg(cta_hover))
+                                .active(move |style| style.bg(cta_pressed))
+                                .on_click(profile_save)
+                                .child("Salvar nome"),
+                        ),
+                ),
+            ))
+            .children(profile_error.map(|error| {
+                settings_section_page(
+                    self.section == SettingsSection::Profile,
+                    text(error).text_color(rgb(0xB94A42)).text_size(px(12.)),
+                )
+            }))
+            .child(settings_section_page(
+                self.section == SettingsSection::Appearance,
+                settings_card(
+                    "Aparência",
+                    "Escolha o tema da interface.",
+                    panel,
+                    border,
+                    fg,
+                    muted,
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(settings_choice(
+                            "theme-system",
+                            "Sistema",
+                            theme_mode == preferences::ThemeMode::System,
+                            raised,
+                            hover,
+                            border,
+                            strong,
+                            fg,
+                            false,
+                            false,
+                            0,
+                            |_, _, _| {},
+                            move |event, window, cx| {
+                                let system_dark = matches!(
+                                    window.appearance(),
+                                    WindowAppearance::Dark | WindowAppearance::VibrantDark
+                                );
+                                let _ = theme_system_entity.update(cx, |planner, cx| {
+                                    planner.set_theme(
+                                        preferences::ThemeMode::System,
+                                        system_dark,
+                                        event,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            },
+                        ))
+                        .child(settings_choice(
+                            "theme-light",
+                            "Claro",
+                            theme_mode == preferences::ThemeMode::Light,
+                            raised,
+                            hover,
+                            border,
+                            strong,
+                            fg,
+                            false,
+                            false,
+                            0,
+                            |_, _, _| {},
+                            move |event, window, cx| {
+                                let _ = theme_light_entity.update(cx, |planner, cx| {
+                                    let system_dark = matches!(
+                                        window.appearance(),
+                                        WindowAppearance::Dark | WindowAppearance::VibrantDark
+                                    );
+                                    planner.set_theme(
+                                        preferences::ThemeMode::Light,
+                                        system_dark,
+                                        event,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            },
+                        ))
+                        .child(settings_choice(
+                            "theme-dark",
+                            "Escuro",
+                            theme_mode == preferences::ThemeMode::Dark,
+                            raised,
+                            hover,
+                            border,
+                            strong,
+                            fg,
+                            false,
+                            false,
+                            0,
+                            |_, _, _| {},
+                            move |event, window, cx| {
+                                let _ = theme_dark_entity.update(cx, |planner, cx| {
+                                    let system_dark = matches!(
+                                        window.appearance(),
+                                        WindowAppearance::Dark | WindowAppearance::VibrantDark
+                                    );
+                                    planner.set_theme(
+                                        preferences::ThemeMode::Dark,
+                                        system_dark,
+                                        event,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            },
+                        )),
+                ),
+            ))
+            .child(settings_section_page(
+                self.section == SettingsSection::Widget,
+                settings_card(
+                    "Widget",
+                    "Escolha em qual canto aparece o resumo.",
+                    panel,
+                    border,
+                    fg,
+                    muted,
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(8.))
+                                .child(settings_choice(
+                                    "widget-top-left",
+                                    "Superior esquerdo",
+                                    corner == WidgetPosition::TopLeft,
+                                    raised,
+                                    hover,
+                                    border,
+                                    strong,
+                                    fg,
+                                    false,
+                                    false,
+                                    0,
+                                    |_, _, _| {},
+                                    move |event, window, cx| {
+                                        let _ = corner_top_left.update(cx, |planner, cx| {
+                                            planner.set_widget_position(
+                                                WidgetPosition::TopLeft,
+                                                event,
+                                                window,
+                                                cx,
+                                            )
+                                        });
+                                    },
+                                ))
+                                .child(settings_choice(
+                                    "widget-top-right",
+                                    "Superior direito",
+                                    corner == WidgetPosition::TopRight,
+                                    raised,
+                                    hover,
+                                    border,
+                                    strong,
+                                    fg,
+                                    false,
+                                    false,
+                                    0,
+                                    |_, _, _| {},
+                                    move |event, window, cx| {
+                                        let _ = corner_top_right.update(cx, |planner, cx| {
+                                            planner.set_widget_position(
+                                                WidgetPosition::TopRight,
+                                                event,
+                                                window,
+                                                cx,
+                                            )
+                                        });
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(8.))
+                                .child(settings_choice(
+                                    "widget-bottom-left",
+                                    "Inferior esquerdo",
+                                    corner == WidgetPosition::BottomLeft,
+                                    raised,
+                                    hover,
+                                    border,
+                                    strong,
+                                    fg,
+                                    false,
+                                    false,
+                                    0,
+                                    |_, _, _| {},
+                                    move |event, window, cx| {
+                                        let _ = corner_bottom_left.update(cx, |planner, cx| {
+                                            planner.set_widget_position(
+                                                WidgetPosition::BottomLeft,
+                                                event,
+                                                window,
+                                                cx,
+                                            )
+                                        });
+                                    },
+                                ))
+                                .child(settings_choice(
+                                    "widget-bottom-right",
+                                    "Inferior direito",
+                                    corner == WidgetPosition::BottomRight,
+                                    raised,
+                                    hover,
+                                    border,
+                                    strong,
+                                    fg,
+                                    false,
+                                    false,
+                                    0,
+                                    |_, _, _| {},
+                                    move |event, window, cx| {
+                                        let _ = corner_bottom_right.update(cx, |planner, cx| {
+                                            planner.set_widget_position(
+                                                WidgetPosition::BottomRight,
+                                                event,
+                                                window,
+                                                cx,
+                                            )
+                                        });
+                                    },
+                                )),
+                        ),
+                ),
+            ))
+            .child(settings_section_page(
+                self.section == SettingsSection::System,
+                settings_card(
+                    "Sistema",
+                    "Comportamento do widget e inicialização.",
+                    panel,
+                    border,
+                    fg,
+                    muted,
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .children(cfg!(windows).then(|| {
+                            div()
+                                .id("widget-always-on-top-settings")
+                                .tab_index(0)
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .rounded(px(8.))
+                                .bg(raised)
+                                .px(px(12.))
+                                .py(px(11.))
+                                .hover(move |style| style.bg(hover))
+                                .on_click(move |event, window, cx| {
+                                    let _ = always_on_top_entity.update(cx, |planner, cx| {
+                                        planner.toggle_widget_always_on_top(event, window, cx)
+                                    });
+                                })
+                                .child(
+                                    text("Widget sempre no topo")
+                                        .text_color(fg)
+                                        .text_size(px(13.)),
+                                )
+                                .child(
+                                    text(if widget_always_on_top {
+                                        "Ativado"
+                                    } else {
+                                        "Desativado"
+                                    })
+                                    .text_color(muted)
+                                    .text_size(px(12.)),
+                                )
+                        }))
+                        .children(cfg!(windows).then(|| {
+                            div()
+                                .id("windows-startup-settings")
+                                .tab_index(0)
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .rounded(px(8.))
+                                .bg(raised)
+                                .px(px(12.))
+                                .py(px(11.))
+                                .hover(move |style| style.bg(hover))
+                                .on_click(move |event, window, cx| {
+                                    let _ = startup_entity.update(cx, |planner, cx| {
+                                        planner.toggle_startup(event, window, cx)
+                                    });
+                                })
+                                .child(
+                                    text("Iniciar com Windows")
+                                        .text_color(fg)
+                                        .text_size(px(13.)),
+                                )
+                                .child(
+                                    text(if startup_enabled {
+                                        "Ativado"
+                                    } else {
+                                        "Desativado"
+                                    })
+                                    .text_color(muted)
+                                    .text_size(px(12.)),
+                                )
+                        })),
+                ),
+            ))
+            .children(startup_error.map(|error| {
+                settings_section_page(
+                    self.section == SettingsSection::System,
+                    text(format!("Erro de inicialização: {error}"))
+                        .text_color(rgb(0xB94A42))
+                        .text_size(px(12.)),
+                )
+            }))
+            .children(
+                preferences_error
+                    .map(|error| text(error).text_color(rgb(0xB94A42)).text_size(px(12.))),
+            );
+
+        let settings_nav = div()
+            .w(px(40.))
+            .ml(px(14.))
+            .flex()
+            .flex_col()
+            .gap(px(11.))
+            .child(settings_nav_item(
+                "settings-nav-profile",
+                "Perfil",
+                icons::Icon::User,
+                self.section == SettingsSection::Profile,
+                raised,
+                hover,
+                border,
+                strong,
+                fg,
+                dark,
+                cx.listener(|this, _, _, cx| {
+                    this.section = SettingsSection::Profile;
+                    cx.notify();
+                }),
+            ))
+            .child(settings_nav_item(
+                "settings-nav-appearance",
+                "Aparência",
+                icons::Icon::Themes,
+                self.section == SettingsSection::Appearance,
+                raised,
+                hover,
+                border,
+                strong,
+                fg,
+                dark,
+                cx.listener(|this, _, _, cx| {
+                    this.section = SettingsSection::Appearance;
+                    cx.notify();
+                }),
+            ))
+            .child(settings_nav_item(
+                "settings-nav-widget",
+                "Widget",
+                icons::Icon::Widget,
+                self.section == SettingsSection::Widget,
+                raised,
+                hover,
+                border,
+                strong,
+                fg,
+                dark,
+                cx.listener(|this, _, _, cx| {
+                    this.section = SettingsSection::Widget;
+                    cx.notify();
+                }),
+            ))
+            .when(cfg!(windows), |nav| {
+                nav.child(settings_nav_item(
+                    "settings-nav-system",
+                    "Sistema",
+                    icons::Icon::System,
+                    self.section == SettingsSection::System,
+                    raised,
+                    hover,
+                    border,
+                    strong,
+                    fg,
+                    dark,
+                    cx.listener(|this, _, _, cx| {
+                        this.section = SettingsSection::System;
+                        cx.notify();
+                    }),
+                ))
+            });
+
+        let close_entity = close_entity.clone();
+        let settings_card = settings_popup::settings_popup(
+            div()
+                .id("settings-popup-event-scope")
+                .size_full()
+                .flex()
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .id("settings-icon-rail")
+                        .w(px(69.))
+                        .h_full()
+                        .flex_col()
+                        .items_start()
+                        .pt(px(29.))
+                        .border_r_1()
+                        .border_color(border)
+                        .child(settings_nav),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .flex_col()
+                        .child(
+                            div()
+                                .h(px(90.))
+                                .w_full()
+                                .pl(header_left)
+                                .pr(px(44.))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    text("Configurações")
+                                        .text_color(fg)
+                                        .text_size(px(16.))
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("settings-content-scroll")
+                                .flex_1()
+                                .overflow_y_scroll()
+                                .pl(body_gutter)
+                                .pr(body_gutter)
+                                .pt(px(20.))
+                                .pb(px(20.))
+                                .child(
+                                    div()
+                                        .pl(content_inset)
+                                        .pr(content_inset)
+                                        .pt(if narrow_settings { px(0.) } else { px(11.) })
+                                        .child(settings_content),
+                                ),
+                        ),
+                ),
+            dark,
+        );
+
+        let settings_float_close = close_entity.clone();
+        let settings_card = div()
+            .relative()
+            .w_full()
+            .max_w(px(780.))
+            .h_full()
+            .max_h(px(640.))
+            .child(settings_card)
+            .child(
+                div()
+                    .id("settings-close-floating")
+                    .tab_index(0)
+                    .absolute()
+                    .top(px(3.))
+                    .right(px(-42.))
+                    .size(px(32.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(border)
+                    .bg(panel)
+                    .shadow_lg()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(muted)
+                    .hover(move |style| style.bg(hover))
+                    .on_click(move |_, window, cx| {
+                        let _ = settings_float_close.update(cx, |planner, cx| {
+                            planner.close_settings(window, cx);
+                        });
+                        cx.stop_propagation();
+                    })
+                    .child(icons::icon(icons::Icon::X, px(15.)).text_color(muted)),
+            );
+
+        div()
+            .id("settings-blur-backdrop")
+            .size_full()
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .backdrop_blur(px(12.))
+            .bg(rgba(0x00000030))
+            .flex()
+            .items_center()
+            .justify_center()
+            .track_focus(&self.focus)
+            .occlude()
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.close(window, cx);
+                cx.stop_propagation();
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key.as_str() == "escape" {
+                    this.close(window, cx);
+                } else {
+                    let _ = this.planner.update(cx, |planner, cx| {
+                        if planner.active_field == Field::Profile {
+                            planner.edit_key(event, cx);
+                            cx.notify();
+                        }
+                    });
+                }
+            }))
+            .child(settings_card)
+    }
+}
+
+struct WidgetWindow {
+    planner: Entity<Planner>,
+    display_bounds: Bounds<Pixels>,
+    last_position: Option<WidgetPosition>,
+    _subscription: Subscription,
+}
+
+impl WidgetWindow {
+    fn new(
+        planner: Entity<Planner>,
+        display_bounds: Bounds<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let subscription = cx.observe(&planner, |_, _, cx| cx.notify());
+        Self {
+            planner,
+            display_bounds,
+            last_position: None,
+            _subscription: subscription,
+        }
+    }
+}
+
+impl Render for WidgetWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let today = Local::now().date_naive();
+        let current_time = Local::now().format("%H:%M").to_string();
+        let current_minutes = time_minutes(&current_time);
+        let planner = self.planner.read(cx);
+        let position = planner.widget_position;
+        let mut eligible: Vec<(usize, &Task)> = planner
+            .tasks
+            .iter()
+            .enumerate()
+            .filter(|(index, task)| {
+                (!task.done || planner.completing_tasks.contains_key(index))
+                    && task.date.is_some_and(|date| {
+                        date > today
+                            || (date == today && time_minutes(&task.time) >= current_minutes)
+                    })
+            })
+            .collect();
+        eligible.sort_by(|(_, a), (_, b)| a.date.cmp(&b.date).then(a.time.cmp(&b.time)));
+        let tasks: Vec<WidgetTask> = eligible
+            .into_iter()
+            .map(|(source_index, task)| WidgetTask {
+                source_index,
+                time: format!(
+                    "{} · {}",
+                    task.time,
+                    weekday_short_pt(task.date.expect("widget task date filtered"))
+                ),
+                title: task.title.clone(),
+                done: task.done,
+                checking: planner
+                    .completing_tasks
+                    .get(&source_index)
+                    .is_some_and(|animation| animation.phase == CompletionPhase::Checking),
+                exiting: planner
+                    .completing_tasks
+                    .get(&source_index)
+                    .is_some_and(|animation| animation.phase == CompletionPhase::Exiting),
+            })
+            .collect();
+        let dark = planner.dark;
+        let hovered_control = planner.widget_hovered;
+        if self.last_position != Some(position) {
+            let local = widget_bounds(self.display_bounds.size, position);
+            let screen_bounds = Bounds::new(self.display_bounds.origin + local.origin, local.size);
+            #[cfg(windows)]
+            set_native_window_bounds(window, screen_bounds);
+            self.last_position = Some(position);
+        }
+
+        let hover_planner = self.planner.clone();
+        let async_app = cx.to_async();
+        let action_planner = self.planner.clone();
+        compact_widget(
+            tasks,
+            dark,
+            hovered_control,
+            move |hovered| {
+                let planner = hover_planner.clone();
+                async_app
+                    .spawn(async move |cx| {
+                        let _ = planner.update(cx, |this, cx| {
+                            this.set_widget_hovered(hovered, cx);
+                        });
+                    })
+                    .detach();
+            },
+            move |action, window, cx| {
+                let _ = action_planner.update(cx, |this, cx| {
+                    match action {
+                        WidgetAction::ToggleDone(index) => {
+                            this.toggle_task_done(*index, true, cx);
+                        }
+                        WidgetAction::AddTask => {
+                            #[cfg(windows)]
+                            if let Some(tray) = &this._tray {
+                                tray.show_main();
+                            }
+                            this.open_editor(None, window, cx);
+                        }
+                        WidgetAction::RestoreMain =>
+                        {
+                            #[cfg(windows)]
+                            if let Some(tray) = &this._tray {
+                                tray.show_main();
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            },
+        )
+    }
+}
+
+#[cfg(windows)]
+type WidgetSubclassProc = Option<
+    unsafe extern "system" fn(*mut std::ffi::c_void, u32, usize, isize, usize, usize) -> isize,
+>;
+
+#[cfg(windows)]
+const WM_CLOSE: u32 = 0x0010;
+#[cfg(windows)]
+const WM_NCDESTROY: u32 = 0x0082;
+#[cfg(windows)]
+const WIDGET_SUBCLASS_ID: usize = 0x4441_4457;
+
+#[cfg(windows)]
+#[link(name = "comctl32")]
+unsafe extern "system" {
+    fn SetWindowSubclass(
+        hwnd: *mut std::ffi::c_void,
+        proc: WidgetSubclassProc,
+        subclass_id: usize,
+        ref_data: usize,
+    ) -> i32;
+    fn RemoveWindowSubclass(
+        hwnd: *mut std::ffi::c_void,
+        proc: WidgetSubclassProc,
+        subclass_id: usize,
+    ) -> i32;
+    fn DefSubclassProc(
+        hwnd: *mut std::ffi::c_void,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize;
+}
+
+#[cfg(windows)]
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn ShowWindow(hwnd: *mut std::ffi::c_void, command: i32) -> i32;
+    fn IsWindow(hwnd: *mut std::ffi::c_void) -> i32;
+    fn IsWindowVisible(hwnd: *mut std::ffi::c_void) -> i32;
+    fn SetForegroundWindow(hwnd: *mut std::ffi::c_void) -> i32;
+    fn SetWindowPos(
+        hwnd: *mut std::ffi::c_void,
+        insert_after: *mut std::ffi::c_void,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        flags: u32,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmSetWindowAttribute(
+        hwnd: *mut std::ffi::c_void,
+        attribute: u32,
+        value: *const std::ffi::c_void,
+        value_size: u32,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+fn hide_native_window_border(hwnd: *mut std::ffi::c_void) {
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+    let color = DWMWA_COLOR_NONE;
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&color as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
+#[cfg(windows)]
+fn set_native_window_topmost(hwnd: *mut std::ffi::c_void, topmost: bool) {
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    let insert_after = if topmost {
+        (-1isize) as *mut std::ffi::c_void
+    } else {
+        (-2isize) as *mut std::ffi::c_void
+    };
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            insert_after,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+#[cfg(windows)]
+fn protect_widget_window(hwnd: *mut std::ffi::c_void, main_hwnd: *mut std::ffi::c_void) -> bool {
+    unsafe {
+        SetWindowSubclass(
+            hwnd,
+            Some(widget_window_proc),
+            WIDGET_SUBCLASS_ID,
+            main_hwnd as usize,
+        ) != 0
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn widget_window_proc(
+    hwnd: *mut std::ffi::c_void,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    _subclass_id: usize,
+    ref_data: usize,
+) -> isize {
+    if message == WM_CLOSE {
+        unsafe {
+            ShowWindow(hwnd, 0);
+            let main_hwnd = ref_data as *mut std::ffi::c_void;
+            if !main_hwnd.is_null() && IsWindow(main_hwnd) != 0 && IsWindowVisible(main_hwnd) == 0 {
+                ShowWindow(main_hwnd, 9);
+                SetForegroundWindow(main_hwnd);
+            }
+        }
+        return 0;
+    }
+    if message == WM_NCDESTROY {
+        unsafe { RemoveWindowSubclass(hwnd, Some(widget_window_proc), WIDGET_SUBCLASS_ID) };
+    }
+    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+}
+
+#[cfg(windows)]
+fn native_window_handle(window: &Window) -> Option<*mut std::ffi::c_void> {
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return None;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return None;
+    };
+    Some(handle.hwnd.get() as *mut std::ffi::c_void)
+}
+
+#[cfg(windows)]
+fn show_native_window(window: &Window) {
+    let Some(hwnd) = native_window_handle(window) else {
+        return;
+    };
+    show_native_handle(hwnd);
+}
+
+#[cfg(windows)]
+fn show_native_handle(hwnd: *mut std::ffi::c_void) {
+    unsafe {
+        ShowWindow(hwnd, 5);
+    }
+}
+
+#[cfg(windows)]
+fn set_native_handle_bounds(
+    hwnd: *mut std::ffi::c_void,
+    bounds: Bounds<Pixels>,
+    scale_factor: f32,
+    flags: u32,
+) {
+    let scale = f64::from(scale_factor);
+    let origin = bounds.origin;
+    let width = bounds.size.width;
+    let height = bounds.size.height;
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            (origin.x.to_f64() * scale).round() as i32,
+            (origin.y.to_f64() * scale).round() as i32,
+            (width.to_f64() * scale).round() as i32,
+            (height.to_f64() * scale).round() as i32,
+            flags,
+        );
+    }
+}
+
+#[cfg(windows)]
+fn set_native_window_bounds(window: &Window, bounds: Bounds<Pixels>) {
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return;
+    };
+    set_native_handle_bounds(
+        handle.hwnd.get() as *mut std::ffi::c_void,
+        bounds,
+        window.scale_factor(),
+        0x0014,
+    );
+}
+
+fn time_minutes(value: &str) -> u32 {
+    let mut parts = value.split(':');
+    let h = parts
+        .next()
+        .and_then(|x| x.parse::<u32>().ok())
+        .unwrap_or(0);
+    let m = parts
+        .next()
+        .and_then(|x| x.parse::<u32>().ok())
+        .unwrap_or(0);
+    h * 60 + m
+}
+
+fn task_group_rank(task: &Task, today: NaiveDate, completing: bool) -> u8 {
+    if task.done && !completing {
+        4
+    } else {
+        match task.date {
+            Some(date) if date < today => 0,
+            Some(date) if date == today => 1,
+            Some(_) => 2,
+            None => 3,
+        }
+    }
+}
+
+fn task_group_name(task: &Task, today: NaiveDate, completing: bool) -> &'static str {
+    match task_group_rank(task, today, completing) {
+        0 => "Anteriores",
+        1 => "Hoje",
+        2 => "Próximas",
+        3 => "Sem data",
+        _ => "Concluídas",
+    }
+}
+
+fn date_label_for(date: NaiveDate) -> String {
+    format!("{} {}", date.day(), month_pt(date))
+}
+
+fn settings_section_page(visible: bool, content: impl IntoElement + 'static) -> impl IntoElement {
+    div().w_full().when(visible, |page| page.child(content))
+}
+
+fn settings_nav_item(
+    id: &'static str,
+    label: &'static str,
+    icon: icons::Icon,
+    selected: bool,
+    raised: Rgba,
+    hover: Rgba,
+    border: Rgba,
+    strong: Rgba,
+    fg: Rgba,
+    dark: bool,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement + 'static {
+    div()
+        .id(id)
+        .tab_index(0)
+        .cursor_pointer()
+        .aria_label(label)
+        .size(px(40.))
+        .rounded(px(10.))
+        .border_1()
+        .border_color(if selected { strong } else { border })
+        .bg(if selected { raised } else { rgba(0x00000000) })
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(fg)
+        .tooltip(move |_, cx| cx.new(|_| SettingsTooltip { label, dark }).into())
+        .hover(move |style| {
+            style
+                .bg(if selected { raised } else { hover })
+                .border_color(strong)
+        })
+        .focus(move |style| style.bg(raised).border_color(strong))
+        .on_click(click)
+        .child(icons::icon(icon, px(19.)).text_color(fg))
+}
+
+struct SettingsTooltip {
+    label: &'static str,
+    dark: bool,
+}
+
+impl Render for SettingsTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let (background, border, foreground) = if self.dark {
+            (rgb(0x24282D), rgb(0x383D44), rgb(0xECEEF1))
+        } else {
+            (rgb(0xFFFFFF), rgb(0xD9DDE2), rgb(0x22252A))
+        };
+        div()
+            .px(px(8.))
+            .py(px(5.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(border)
+            .bg(background)
+            .text_color(foreground)
+            .text_size(px(11.))
+            .child(self.label)
+    }
+}
+
+fn settings_card(
+    title: &'static str,
+    description: &'static str,
+    panel: Rgba,
+    border: Rgba,
+    fg: Rgba,
+    muted: Rgba,
+    content: impl IntoElement + 'static,
+) -> impl IntoElement {
+    div()
+        .w_full()
+        .rounded(px(12.))
+        .border_1()
+        .border_color(border)
+        .bg(panel)
+        .p(px(18.))
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            text(title)
+                .text_color(fg)
+                .text_size(px(16.))
+                .font_weight(FontWeight::SEMIBOLD),
+        )
+        .child(text(description).text_color(muted).text_size(px(12.)))
+        .child(content)
+}
+
+fn settings_choice(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    raised: Rgba,
+    hover: Rgba,
+    border: Rgba,
+    strong: Rgba,
+    fg: Rgba,
+    is_hovered: bool,
+    has_hovered: bool,
+    transition: u32,
+    on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement + 'static {
+    let base = raised;
+    let hover = if active { raised } else { hover };
+    let element = div()
+        .id(id)
+        .tab_index(0)
+        .cursor_pointer()
+        .flex_1()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(if active { strong } else { border })
+        .bg(base)
+        .px(px(12.))
+        .py(px(11.))
+        .text_color(fg)
+        .text_size(px(12.))
+        .focus(move |style| style.border_color(strong).bg(hover))
+        .active(move |style| style.bg(raised))
+        .on_hover(on_hover)
+        .on_click(click)
+        .child(label);
+    animated_background(
+        element,
+        id,
+        base,
+        is_hovered,
+        has_hovered,
+        transition,
+        hover,
+    )
+}
+
+fn first_of_month(date: NaiveDate) -> NaiveDate {
+    date.with_day(1).unwrap_or(date)
+}
+
+fn shift_month(date: NaiveDate, amount: i32) -> NaiveDate {
+    let month_index = date.year() * 12 + date.month0() as i32 + amount;
+    let year = month_index.div_euclid(12);
+    let month = month_index.rem_euclid(12) as u32 + 1;
+    NaiveDate::from_ymd_opt(year, month, 1).unwrap_or(first_of_month(date))
+}
+
+fn widget_position_from_preference(value: &str) -> WidgetPosition {
+    match value {
+        "TopLeft" => WidgetPosition::TopLeft,
+        "TopRight" => WidgetPosition::TopRight,
+        "BottomLeft" => WidgetPosition::BottomLeft,
+        "BottomRight" => WidgetPosition::BottomRight,
+        _ => WidgetPosition::BottomRight,
+    }
+}
+
+fn preference_from_widget_position(position: WidgetPosition) -> &'static str {
+    match position {
+        WidgetPosition::TopLeft => "TopLeft",
+        WidgetPosition::TopRight => "TopRight",
+        WidgetPosition::BottomLeft => "BottomLeft",
+        WidgetPosition::BottomRight => "BottomRight",
+    }
+}
+
+fn weekday_short_pt(date: NaiveDate) -> &'static str {
+    match date.weekday().num_days_from_monday() {
+        0 => "Seg",
+        1 => "Ter",
+        2 => "Qua",
+        3 => "Qui",
+        4 => "Sex",
+        5 => "Sáb",
+        _ => "Dom",
+    }
+}
+
+fn month_pt(date: NaiveDate) -> &'static str {
+    match date.month() {
+        1 => "janeiro",
+        2 => "fevereiro",
+        3 => "março",
+        4 => "abril",
+        5 => "maio",
+        6 => "junho",
+        7 => "julho",
+        8 => "agosto",
+        9 => "setembro",
+        10 => "outubro",
+        11 => "novembro",
+        _ => "dezembro",
+    }
+}
+
+fn lerp_rgba(from: Rgba, to: Rgba, amount: f32) -> Rgba {
+    let amount = amount.clamp(0.0, 1.0);
+    Rgba::new(
+        from.color.red + (to.color.red - from.color.red) * amount,
+        from.color.green + (to.color.green - from.color.green) * amount,
+        from.color.blue + (to.color.blue - from.color.blue) * amount,
+        from.alpha + (to.alpha - from.alpha) * amount,
+    )
+}
+
+fn animated_background<E: IntoElement + Styled + 'static>(
+    element: E,
+    id: &'static str,
+    base: Rgba,
+    hovered: bool,
+    seen: bool,
+    transition: u32,
+    hover: Rgba,
+) -> impl IntoElement + 'static {
+    let from = if seen && !hovered { hover } else { base };
+    let to = if seen && hovered { hover } else { base };
+    let animation_id = SharedString::from(format!(
+        "{id}-{}-{transition}",
+        if hovered { "hovered" } else { "rest" }
+    ));
+    element.with_animation(
+        animation_id,
+        Animation::new(std::time::Duration::from_millis(130)),
+        move |element, delta| element.bg(lerp_rgba(from, to, delta)),
+    )
+}
+
+fn filter_section(label: &'static str, _raised: Rgba, fg: Rgba) -> Div {
+    div().flex().flex_col().gap(px(4.)).child(
+        text(label)
+            .text_color(fg)
+            .text_size(px(11.))
+            .font_weight(FontWeight::BOLD),
+    )
+}
+
+fn task_menu_option(
+    label: &'static str,
+    foreground: Rgba,
+    hover: Rgba,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement + 'static {
+    div()
+        .id(SharedString::from(format!("task-menu-option-{label}")))
+        .cursor_pointer()
+        .w_full()
+        .px(px(9.))
+        .py(px(7.))
+        .rounded(px(6.))
+        .text_color(foreground)
+        .text_size(px(12.))
+        .hover(move |style| style.bg(hover))
+        .on_click(move |event, window, cx| {
+            cx.stop_propagation();
+            on_click(event, window, cx);
+        })
+        .child(label)
+}
+
+fn filter_option(
+    id: &'static str,
+    label: &'static str,
+    selected: bool,
+    raised: Rgba,
+    hover: Rgba,
+    border: Rgba,
+    fg: Rgba,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_keyboard_activate: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement + 'static {
+    div()
+        .id(id)
+        .tab_index(0)
+        .cursor_pointer()
+        .w_full()
+        .px(px(9.))
+        .py(px(7.))
+        .rounded(px(7.))
+        .border_1()
+        .border_color(if selected { fg } else { border })
+        .bg(raised)
+        .text_color(fg)
+        .text_size(px(12.))
+        .hover(move |style| style.bg(hover))
+        .focus(move |style| style.border_1().border_color(border))
+        .on_click(move |event, window, cx| {
+            cx.stop_propagation();
+            on_click(event, window, cx);
+        })
+        .on_key_down(on_keyboard_activate)
+        .child(if selected {
+            format!("✓  {label}")
+        } else {
+            label.to_string()
+        })
+}
+fn validation_message(active: Field, field: Field, error: Option<&str>) -> Option<Div> {
+    if active == field {
+        error.map(|message| {
+            text(message.to_owned())
+                .text_color(rgb(0xD26A51))
+                .text_size(px(11.))
+        })
+    } else {
+        None
+    }
+}
+
+fn editable_text(
+    id: &'static str,
+    value: &str,
+    placeholder: &str,
+    active: bool,
+    cursor: usize,
+    foreground: Rgba,
+    muted: Rgba,
+) -> Div {
+    let display = if value.is_empty() { placeholder } else { value };
+    let color = if value.is_empty() { muted } else { foreground };
+    let chars: Vec<char> = display.chars().collect();
+    let cursor = cursor.min(chars.len());
+    let before: String = chars.iter().take(cursor).collect();
+    let after: String = chars.iter().skip(cursor).collect();
+    let mut text = div().flex().items_center().text_color(color).child(before);
+    if active {
+        text = text.child(
+            div().w(px(1.)).h(px(16.)).bg(color).with_animation(
+                format!("task-editor-caret-{id}"),
+                Animation::new(Motion::new(StdDuration::from_millis(650)).alternate())
+                    .repeat_synced()
+                    .with_max_fps(8.),
+                |element, progress| element.opacity(if progress < 0.5 { 1. } else { 0. }),
+            ),
+        );
+    }
+    text.child(after)
+}
+
+fn editor_panel(
+    date_picker: impl IntoElement + 'static,
+    calendar_open: bool,
+    dark: bool,
+    panel: Rgba,
+    raised: Rgba,
+    border: Rgba,
+    strong: Rgba,
+    fg: Rgba,
+    muted: Rgba,
+    accent: Rgba,
+    description: &str,
+    title_input: WeakEntity<EditableTextState>,
+    description_input: WeakEntity<EditableTextState>,
+    date: &str,
+    time: &str,
+    duration: &str,
+    error: Option<&str>,
+    space: Space,
+    active: Field,
+    cursor: usize,
+    select_all: bool,
+    editing: bool,
+    title_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    description_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    date_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    date_blur: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    time_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    time_blur: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    duration_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    duration_blur: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    space_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    save_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cancel_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    remove_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let cancel_click = Rc::new(cancel_click);
+    let cancel_header = cancel_click.clone();
+    let cancel_footer = cancel_click.clone();
+    let cancel_backdrop = cancel_click.clone();
+    let remove_click = Rc::new(remove_click);
+    let field_bg = |chosen: bool| if chosen { raised } else { panel };
+    let date_value = if date.is_empty() {
+        "Sem data (opcional)"
+    } else {
+        date
+    };
+    let description_height = px(90.);
+    let active_border = strong;
+    div()
+        .id("task-editor-backdrop")
+        .absolute()
+        .top(px(0.))
+        .left(px(0.))
+        .right(px(0.))
+        .bottom(px(0.))
+        .bg(rgba(0x00000050))
+        .backdrop_blur(px(12.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .occlude()
+        .on_click(move |event, window, cx| {
+            cancel_backdrop(event, window, cx);
+            cx.stop_propagation();
+        })
+        .child(
+            div()
+                .relative()
+                .w(px(460.))
+                .child(
+                    div()
+                        .id("task-editor-panel")
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .w(px(460.))
+                        .min_h(if calendar_open { px(720.) } else { px(0.) })
+                        .rounded(px(14.))
+                        .border_1()
+                        .border_color(border)
+                        .bg(panel)
+                        .p(px(24.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(15.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    text("Tarefa")
+                                        .text_color(fg)
+                                        .text_size(px(20.))
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                ),
+                        )
+                .child(
+                    text("Título e descrição: clique para posicionar o cursor; Ctrl+A seleciona; Ctrl+C/V copiam e colam. Enter salva o título; Enter quebra linha na descrição; Ctrl+Enter salva; Esc fecha.")
+                        .text_color(muted)
+                        .text_size(px(12.)),
+                )
+                .child(
+                    text(format!("TÍTULO (MÁX. {MAX_TASK_TITLE_CHARS})"))
+                        .text_color(muted)
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::BOLD),
+                )
+                .child(
+                    div()
+                        .id("field-title")
+                        .cursor_text()
+                        .h(px(44.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(if matches!(active, Field::Title) {
+                            active_border
+                        } else {
+                            border
+                        })
+                        .bg(if active == Field::Title && select_all {
+                            raised
+                        } else {
+                            field_bg(matches!(active, Field::Title))
+                        })
+                        .px(px(12.))
+                        .flex()
+                        .items_center()
+                        .text_color(fg)
+                        .text_size(px(13.))
+                        .on_click(title_click)
+                        .child(
+                            text_input("title")
+                                .state(title_input)
+                                .placeholder("Nome da tarefa")
+                                .placeholder_color(muted)
+                                .caret_color(rgb_to_hsla(fg))
+                                .selection_color(rgb_to_hsla(accent))
+                                .caret_blink_interval(StdDuration::from_millis(650))
+                                .size_full()
+                                .min_h_auto()
+                                .whitespace_nowrap()
+                                .text_size(px(13.))
+                                .text_color(fg),
+                        ),
+                )
+                .children(validation_message(active, Field::Title, error))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            text("DESCRIÇÃO (OPCIONAL)")
+                                .text_color(muted)
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::BOLD),
+                        )
+                        .child(
+                            text(format!(
+                                "{}/{}",
+                                description.chars().count(),
+                                MAX_TASK_DESCRIPTION_CHARS
+                            ))
+                            .text_color(muted)
+                            .text_size(px(10.)),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("field-description")
+                        .cursor_text()
+                        .w_full()
+                        .h(description_height)
+                        .overflow_hidden()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(if matches!(active, Field::Description) {
+                            active_border
+                        } else {
+                            border
+                        })
+                        .bg(if active == Field::Description && select_all {
+                            raised
+                        } else {
+                            field_bg(matches!(active, Field::Description))
+                        })
+                        .px(px(12.))
+                        .py(px(9.))
+                        .text_color(fg)
+                        .on_click(description_click)
+                        .child(
+                            text_area("description")
+                                .state(description_input)
+                                .placeholder("Descreva os detalhes da tarefa")
+                                .placeholder_color(muted)
+                                .caret_color(rgb_to_hsla(fg))
+                                .selection_color(rgb_to_hsla(accent))
+                                .caret_blink_interval(StdDuration::from_millis(650))
+                                .w(px(384.))
+                                .h(px(68.))
+                                .whitespace_normal()
+                                .overflow_y_scroll()
+                                .text_size(px(13.))
+                                .text_color(fg),
+                        ),
+                )
+                .children(validation_message(active, Field::Description, error))
+                .child(
+                    text(format!("O título aceita até {MAX_TASK_TITLE_CHARS} caracteres. A descrição aceita até {MAX_TASK_DESCRIPTION_CHARS} caracteres."))
+                        .text_color(muted)
+                        .text_size(px(10.)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(7.))
+                                .child(
+                                    text("DATA  DD/MM/AAAA OU HOJE")
+                                        .text_color(muted)
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::BOLD),
+                                )
+                                .child(
+                                    div()
+                                        .id("field-date")
+                                        .cursor_text()
+                                        .h(px(42.))
+                                        .rounded(px(8.))
+                                        .border_1()
+                                        .border_color(if matches!(active, Field::Date) {
+                                            active_border
+                                        } else {
+                                            border
+                                        })
+                                        .bg(if active == Field::Date && select_all {
+                                            raised
+                                        } else {
+                                            field_bg(matches!(active, Field::Date))
+                                        })
+                                        .px(px(12.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .text_color(fg)
+                                        .text_size(px(13.))
+                                        .on_click(date_click)
+                                        .on_mouse_down_out(date_blur)
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .flex()
+                                                .items_center()
+                                                .overflow_hidden()
+                                                .child(editable_text(
+                                                    "date",
+                                                    date,
+                                                    date_value,
+                                                    active == Field::Date,
+                                                    cursor,
+                                                    fg,
+                                                    muted,
+                                                )),
+                                        )
+                                        .child(
+                                            icons::icon(icons::Icon::CalendarDays, px(15.))
+                                                .text_color(fg),
+                                        ),
+                                )
+                                .children(validation_message(active, Field::Date, error)),
+                        )
+                        .child(
+                            div()
+                                .w(px(120.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(7.))
+                                .child(
+                                    text("HORA")
+                                        .text_color(muted)
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::BOLD),
+                                )
+                                .child(
+                                    div()
+                                        .id("field-time")
+                                        .cursor_text()
+                                        .h(px(42.))
+                                        .rounded(px(8.))
+                                        .border_1()
+                                        .border_color(if matches!(active, Field::Time) {
+                                            active_border
+                                        } else {
+                                            border
+                                        })
+                                        .bg(if active == Field::Time && select_all {
+                                            raised
+                                        } else {
+                                            field_bg(matches!(active, Field::Time))
+                                        })
+                                        .px(px(12.))
+                                        .flex()
+                                        .items_center()
+                                        .text_color(fg)
+                                        .text_size(px(13.))
+                                        .on_click(time_click)
+                                        .on_mouse_down_out(time_blur)
+                                        .child(editable_text(
+                                            "time",
+                                            time,
+                                            "",
+                                            active == Field::Time,
+                                            cursor,
+                                            fg,
+                                            muted,
+                                        )),
+                                )
+                                .children(validation_message(active, Field::Time, error))
+                                .child(
+                                    div()
+                                        .w(px(92.))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(7.))
+                                        .child(
+                                            text("DURAÇÃO")
+                                                .text_color(muted)
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::BOLD),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("field-duration")
+                                                .cursor_text()
+                                                .h(px(42.))
+                                                .rounded(px(8.))
+                                                .border_1()
+                                                .border_color(
+                                                    if matches!(active, Field::Duration) {
+                                                        active_border
+                                                    } else {
+                                                        border
+                                                    },
+                                                )
+                                                .bg(if active == Field::Duration && select_all {
+                                                    raised
+                                                } else {
+                                                    field_bg(matches!(active, Field::Duration))
+                                                })
+                                                .px(px(12.))
+                                                .flex()
+                                                .items_center()
+                                                .text_color(fg)
+                                                .text_size(px(13.))
+                                                .on_click(duration_click)
+                                                .on_mouse_down_out(duration_blur)
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .child(editable_text(
+                                                            "duration",
+                                                            duration,
+                                                            "",
+                                                            active == Field::Duration,
+                                                            cursor,
+                                                            fg,
+                                                            muted,
+                                                        ))
+                                                        .child(
+                                                            text(" min")
+                                                                .text_color(muted)
+                                                                .text_size(px(13.)),
+                                                        ),
+                                                ),
+                                        )
+                                        .children(validation_message(
+                                            active,
+                                            Field::Duration,
+                                            error,
+                                        )),
+                                ),
+                        ),
+                )
+                .child(
+                    text("ESPAÇO")
+                        .text_color(muted)
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::BOLD),
+                )
+                .child(
+                    div()
+                        .id("field-space")
+                        .cursor_pointer()
+                        .h(px(42.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(border)
+                        .bg(raised)
+                        .px(px(12.))
+                        .flex()
+                        .items_center()
+                        .text_color(accent)
+                        .text_size(px(13.))
+                        .on_click(space_click)
+                        .child(if space == Space::Work {
+                            "●  Trabalho   (clique para trocar)"
+                        } else {
+                            "●  Pessoal   (clique para trocar)"
+                        }),
+                )
+                .child(
+                    div()
+                        .mt(px(8.))
+                        .flex()
+                        .justify_end()
+                        .gap(px(9.))
+                        .children(if editing {
+                            let remove = remove_click.clone();
+                            Some(
+                                div()
+                                    .id("remove-editor-task")
+                                    .cursor_pointer()
+                                    .px(px(14.))
+                                    .py(px(10.))
+                                    .rounded(px(8.))
+                                    .bg(if dark { rgb(0x39231F) } else { rgb(0xFCEAE6) })
+                                    .text_color(if dark { rgb(0xF1A194) } else { rgb(0xA43D2B) })
+                                    .text_size(px(12.))
+                                    .on_click(move |event, window, cx| remove(event, window, cx))
+                                    .child("Excluir tarefa"),
+                            )
+                        } else {
+                            None
+                        })
+                        .child(
+                            div()
+                                .id("cancel-editor")
+                                .cursor_pointer()
+                                .px(px(14.))
+                                .py(px(10.))
+                                .rounded(px(8.))
+                                .bg(raised)
+                                .hover(move |style| {
+                                    style.bg(if dark {
+                                        rgb(0x30363D)
+                                    } else {
+                                        rgb(0xE1E4E8)
+                                    })
+                                })
+                                .text_color(fg)
+                                .text_size(px(12.))
+                                .on_click(move |event, window, cx| cancel_footer(event, window, cx))
+                                .child("Cancelar"),
+                        )
+                        .child(
+                            div()
+                                .id("save-editor")
+                                .cursor_pointer()
+                                .px(px(15.))
+                                .py(px(10.))
+                                .rounded(px(8.))
+                                .bg(accent)
+                                .hover(move |style| {
+                                    style.bg(if dark {
+                                        rgb(0xF2F3F5)
+                                    } else {
+                                        rgb(0xD6DBE1)
+                                    })
+                                })
+                                .text_color(rgb(0x23262B))
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::BOLD)
+                                .on_click(save_click)
+                                .child("Salvar tarefa"),
+                        ),
+                )
+                .child(date_picker),
+        )
+        .child(
+            div()
+                .id("close-editor-floating")
+                .tab_index(0)
+                .absolute()
+                .top(px(3.))
+                .right(px(-42.))
+                .size(px(32.))
+                .rounded_full()
+                .border_1()
+                .border_color(border)
+                .bg(panel)
+                .shadow_lg()
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(muted)
+                .hover(move |style| style.bg(raised).border_color(strong))
+                .on_click(move |event, window, cx| {
+                    cancel_header(event, window, cx);
+                    cx.stop_propagation();
+                })
+                .child(icons::icon(icons::Icon::X, px(15.)).text_color(muted)),
+        ),
+    )
+}
