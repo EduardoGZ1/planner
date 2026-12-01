@@ -11,6 +11,7 @@ const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(crate) enum Command {
+    ShowMain,
     List,
     ListRoutines,
     Create {
@@ -94,6 +95,7 @@ fn default_duration() -> u16 {
 
 fn apply(tasks: &mut Vec<Task>, command: Command) -> Result<serde_json::Value, String> {
     match command {
+        Command::ShowMain => Err("O aplicativo não está aberto".into()),
         Command::List => serde_json::to_value(
             tasks
                 .iter()

@@ -19,6 +19,9 @@ pub struct Preferences {
     pub dark: bool,
     pub widget_corner: String,
     pub widget_always_on_top: bool,
+    pub custom_themes: Vec<crate::themes::CustomTheme>,
+    pub active_custom_theme: Option<uuid::Uuid>,
+    pub active_theme_snapshot: Option<crate::themes::CustomTheme>,
 }
 
 impl Default for Preferences {
@@ -29,6 +32,9 @@ impl Default for Preferences {
             dark: true,
             widget_corner: "BottomRight".into(),
             widget_always_on_top: true,
+            custom_themes: Vec::new(),
+            active_custom_theme: None,
+            active_theme_snapshot: None,
         }
     }
 }
@@ -52,6 +58,7 @@ pub enum ThemeMode {
     System,
     Light,
     Dark,
+    MidnightPurple,
 }
 
 impl ThemeMode {
@@ -59,7 +66,7 @@ impl ThemeMode {
         match self {
             Self::System => system_dark,
             Self::Light => false,
-            Self::Dark => true,
+            Self::Dark | Self::MidnightPurple => true,
         }
     }
 }
@@ -81,6 +88,12 @@ struct PreferencesFile {
     widget_corner: WidgetCorner,
     #[serde(default = "default_widget_always_on_top")]
     widget_always_on_top: bool,
+    #[serde(default)]
+    custom_themes: Vec<crate::themes::CustomTheme>,
+    #[serde(default)]
+    active_custom_theme: Option<uuid::Uuid>,
+    #[serde(default)]
+    active_theme_snapshot: Option<crate::themes::CustomTheme>,
 }
 
 fn default_widget_always_on_top() -> bool {
@@ -91,8 +104,12 @@ fn default_widget_always_on_top() -> bool {
 #[serde(rename_all = "snake_case")]
 enum WidgetCorner {
     TopLeft,
+    TopCenter,
     TopRight,
+    MiddleLeft,
+    MiddleRight,
     BottomLeft,
+    BottomCenter,
     BottomRight,
 }
 
@@ -100,12 +117,16 @@ impl WidgetCorner {
     fn from_api_value(value: &str) -> io::Result<Self> {
         match value {
             "TopLeft" | "top_left" => Ok(Self::TopLeft),
+            "TopCenter" | "top_center" => Ok(Self::TopCenter),
             "TopRight" | "top_right" => Ok(Self::TopRight),
+            "MiddleLeft" | "middle_left" => Ok(Self::MiddleLeft),
+            "MiddleRight" | "middle_right" => Ok(Self::MiddleRight),
             "BottomLeft" | "bottom_left" => Ok(Self::BottomLeft),
+            "BottomCenter" | "bottom_center" => Ok(Self::BottomCenter),
             "BottomRight" | "bottom_right" => Ok(Self::BottomRight),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "widget_corner must be TopLeft, TopRight, BottomLeft, or BottomRight",
+                "invalid widget position",
             )),
         }
     }
@@ -113,8 +134,12 @@ impl WidgetCorner {
     fn api_value(self) -> &'static str {
         match self {
             Self::TopLeft => "TopLeft",
+            Self::TopCenter => "TopCenter",
             Self::TopRight => "TopRight",
+            Self::MiddleLeft => "MiddleLeft",
+            Self::MiddleRight => "MiddleRight",
             Self::BottomLeft => "BottomLeft",
+            Self::BottomCenter => "BottomCenter",
             Self::BottomRight => "BottomRight",
         }
     }
@@ -166,6 +191,9 @@ pub fn load() -> LoadResult {
         dark: file.dark,
         widget_corner: file.widget_corner.api_value().into(),
         widget_always_on_top: file.widget_always_on_top,
+        custom_themes: file.custom_themes,
+        active_custom_theme: file.active_custom_theme,
+        active_theme_snapshot: file.active_theme_snapshot,
     })
 }
 
@@ -182,11 +210,14 @@ pub fn save(preferences: &Preferences) -> io::Result<()> {
         dark: match preferences.theme_mode {
             ThemeMode::System => preferences.dark,
             ThemeMode::Light => false,
-            ThemeMode::Dark => true,
+            ThemeMode::Dark | ThemeMode::MidnightPurple => true,
         },
         theme_mode: Some(preferences.theme_mode),
         widget_corner: WidgetCorner::from_api_value(&preferences.widget_corner)?,
         widget_always_on_top: preferences.widget_always_on_top,
+        custom_themes: preferences.custom_themes.clone(),
+        active_custom_theme: preferences.active_custom_theme,
+        active_theme_snapshot: preferences.active_theme_snapshot.clone(),
     };
     let contents = serde_json::to_vec_pretty(&file).map_err(io::Error::other)?;
     let temporary = write_temporary_file(parent, &contents)?;

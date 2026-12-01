@@ -1,4 +1,5 @@
-use gpui::{InteractiveElement, IntoElement, ParentElement, Styled, div, px, rgb};
+use crate::themes::rgb;
+use gpui::{InteractiveElement, IntoElement, ParentElement, Styled, div, px};
 
 /// Wrap existing settings content in a compact card for a caller-owned overlay.
 /// The caller controls centering, backdrop, dismissal, and the content handlers.

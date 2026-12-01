@@ -1,6 +1,6 @@
 use chrono::{Datelike, Duration, Local, NaiveDate};
 use std::time::Duration as StdDuration;
-use std::{collections::HashMap, rc::Rc};
+use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 use gpui::prelude::*;
 use gpui::*;
@@ -9,6 +9,7 @@ use gpui_ce_elements::editable_text::{
     actions::{DEFAULT_INPUT_CONTEXT, default_bindings},
     text_area, text_input,
 };
+use gpui_ce_elements::switch::BaseSwitch;
 #[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,8 @@ mod settings_popup;
 mod startup;
 mod task_cli;
 mod task_input;
+mod themes;
+use themes::{rgb, rgba};
 #[cfg(windows)]
 mod task_ipc;
 mod titlebar;
@@ -45,7 +48,10 @@ fn main() {
     #[cfg(windows)]
     let _instance_guard = match task_ipc::acquire_instance() {
         Some(guard) => guard,
-        None => return,
+        None => {
+            let _ = task_ipc::send(&task_cli::Command::ShowMain);
+            return;
+        }
     };
     let start_hidden = cfg!(windows) && startup::starts_in_tray();
     gpui_platform::application()
@@ -281,11 +287,30 @@ enum WindowControlAction {
 }
 
 struct Planner {
+    current_page: titlebar::NavigationPage,
+    navigation_indicator_from: f32,
+    navigation_indicator_position: Rc<Cell<f32>>,
+    navigation_animation_version: u64,
+    navigation_open: bool,
+    navigation_hovered: Option<titlebar::NavigationPage>,
     profile_name: String,
     profile_name_draft: String,
     profile_error: Option<String>,
     dark: bool,
     theme_mode: preferences::ThemeMode,
+    custom_themes: Vec<themes::CustomTheme>,
+    active_custom_theme: Option<uuid::Uuid>,
+    active_theme_snapshot: Option<themes::CustomTheme>,
+    theme_draft: Option<themes::CustomTheme>,
+    theme_error: Option<String>,
+    theme_color_selected: u32,
+    theme_name_input: Entity<EditableTextState>,
+    theme_color_input: Entity<EditableTextState>,
+    theme_color_programmatic: usize,
+    theme_hsv: (f32, f32, f32),
+    theme_wheel_bounds: Rc<Cell<Bounds<Pixels>>>,
+    theme_brightness_bounds: Rc<Cell<Bounds<Pixels>>>,
+    theme_drag_wheel: Option<bool>,
     tasks: Vec<Task>,
     agenda_scroll: ScrollHandle,
     agenda_drag: Option<(Pixels, Pixels)>,
@@ -324,6 +349,10 @@ struct Planner {
     filters_open: bool,
     task_menu_open: Option<usize>,
     task_menu_position: Option<Point<Pixels>>,
+    theme_menu_open: Option<uuid::Uuid>,
+    theme_menu_position: Option<Point<Pixels>>,
+    action_menu_closing: bool,
+    action_menu_revision: u64,
     editor_error: Option<String>,
     date_picker_open: bool,
     date_picker_month: NaiveDate,
@@ -461,6 +490,9 @@ impl Planner {
             dark: self.dark,
             widget_corner: preference_from_widget_position(self.widget_position).into(),
             widget_always_on_top: self.widget_always_on_top,
+            custom_themes: self.custom_themes.clone(),
+            active_custom_theme: self.active_custom_theme,
+            active_theme_snapshot: self.active_theme_snapshot.clone(),
         };
         match preferences::save(&preferences) {
             Ok(()) => self.preferences_error = None,
@@ -542,6 +574,17 @@ impl Planner {
         cx.spawn(async move |this, cx| {
             while let Ok(pending) = command_rx.recv().await {
                 let _ = this.update(cx, |planner, cx| {
+                    #[cfg(windows)]
+                    if matches!(&pending.command, task_cli::Command::ShowMain) {
+                        let response = if let Some(tray) = &planner._tray {
+                            tray.show_main();
+                            task_cli::Response { ok: true, result: None, error: None }
+                        } else {
+                            task_cli::Response { ok: false, result: None, error: Some("Bandeja indisponível".into()) }
+                        };
+                        let _ = pending.reply.send(response);
+                        return;
+                    }
                     let is_read_only = matches!(&pending.command, task_cli::Command::List | task_cli::Command::ListRoutines);
                     let before = planner.tasks.clone();
                     let mut response = if !is_read_only && planner.editor_open {
@@ -666,16 +709,71 @@ impl Planner {
         let effective_dark = preferences.effective_dark(false);
         let title_input = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
         let description_input = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
+        let theme_name_input = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
+        let theme_color_input = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
         let subscriptions = vec![
             cx.subscribe(&title_input, |_, _, _: &TextChanged, cx| cx.notify()),
             cx.subscribe(&description_input, |_, _, _: &TextChanged, cx| cx.notify()),
+            cx.subscribe(&theme_name_input, |_, _, _: &TextChanged, cx| cx.notify()),
+            cx.subscribe(&theme_color_input, |this, input, _: &TextChanged, cx| {
+                if this.theme_color_programmatic > 0 {
+                    this.theme_color_programmatic -= 1;
+                    cx.notify();
+                    return;
+                }
+                let value = input
+                    .read(cx)
+                    .as_str()
+                    .trim()
+                    .trim_start_matches('#')
+                    .to_string();
+                if value.len() == 6 {
+                    if let Ok(color) = u32::from_str_radix(&value, 16) {
+                        this.theme_hsv = themes::rgb_to_hsv(color, this.theme_hsv);
+                        if let Some(draft) = &mut this.theme_draft {
+                            if let Some(role) = themes::ROLES
+                                .iter()
+                                .find(|role| role.key == this.theme_color_selected)
+                            {
+                                role.set(draft, color);
+                            }
+                        }
+                    }
+                }
+                cx.notify();
+            }),
         ];
         Self {
+            current_page: titlebar::NavigationPage::Tasks,
+            navigation_indicator_from: 0.,
+            navigation_indicator_position: Rc::new(Cell::new(0.)),
+            navigation_animation_version: 0,
+            navigation_open: false,
+            navigation_hovered: None,
             profile_name: preferences.profile_name.clone(),
             profile_name_draft: preferences.profile_name,
             profile_error: None,
             dark: effective_dark,
             theme_mode: preferences.theme_mode,
+            custom_themes: preferences.custom_themes,
+            active_custom_theme: preferences.active_custom_theme,
+            active_theme_snapshot: preferences.active_theme_snapshot,
+            theme_draft: None,
+            theme_error: None,
+            theme_color_selected: themes::ROLES[0].key,
+            theme_name_input,
+            theme_color_input,
+            theme_color_programmatic: 0,
+            theme_hsv: (0., 0., 1.),
+            theme_wheel_bounds: Rc::new(Cell::new(Bounds::new(
+                point(px(0.), px(0.)),
+                size(px(168.), px(168.)),
+            ))),
+            theme_brightness_bounds: Rc::new(Cell::new(Bounds::new(
+                point(px(0.), px(0.)),
+                size(px(20.), px(168.)),
+            ))),
+            theme_drag_wheel: None,
             tasks,
             agenda_scroll: ScrollHandle::new(),
             agenda_drag: None,
@@ -714,6 +812,10 @@ impl Planner {
             filters_open: false,
             task_menu_open: None,
             task_menu_position: None,
+            theme_menu_open: None,
+            theme_menu_position: None,
+            action_menu_closing: false,
+            action_menu_revision: 0,
             editor_error: None,
             date_picker_open: false,
             date_picker_month: first_of_month(today),
@@ -760,6 +862,14 @@ impl Planner {
             self.draft_time = task.time.clone();
             self.draft_duration = task.duration.to_string();
             self.draft_space = task.space;
+            if let Some(routine) = &task.routine {
+                self.draft_routine = true;
+                self.draft_routine_once = routine.end == task.time;
+                self.draft_routine_end = routine.end.clone();
+                self.draft_routine_interval = routine.interval.to_string();
+                self.draft_routine_days =
+                    std::array::from_fn(|day| routine.weekdays.contains(&(day as u32)));
+            }
         } else {
             let now = Local::now();
             self.draft_title.clear();
@@ -841,7 +951,7 @@ impl Planner {
                 return;
             }
         };
-        if self.draft_routine && self.editor.is_none() {
+        if self.draft_routine {
             let interval = if self.draft_routine_once {
                 1
             } else {
@@ -856,12 +966,28 @@ impl Planner {
                     }
                 }
             };
+            let editing_id = self
+                .editor
+                .and_then(|index| self.tasks.get(index))
+                .filter(|task| task.routine.is_some())
+                .map(|task| task.id);
+            let routine_date = editing_id
+                .and_then(|id| self.tasks.iter().find(|task| task.id == id))
+                .and_then(|task| task.date)
+                .or(date)
+                .map(|d| d.to_string());
+            let mut replacement = Vec::new();
+            let target = if editing_id.is_some() {
+                &mut replacement
+            } else {
+                &mut self.tasks
+            };
             let response = task_cli::handle(
-                &mut self.tasks,
+                target,
                 task_cli::Command::CreateRoutine {
                     title,
                     description,
-                    date: date.map(|d| d.to_string()),
+                    date: routine_date,
                     end: if self.draft_routine_once {
                         time.clone()
                     } else {
@@ -883,11 +1009,46 @@ impl Planner {
                 self.editor_error = response.error;
                 return;
             }
+            if let Some(id) = editing_id {
+                let original = self.tasks.iter().find(|task| task.id == id).cloned();
+                if let Some(original) = original {
+                    let now = Local::now().naive_local();
+                    self.tasks.retain(|task| {
+                        task.id != id
+                            && (task.routine_id != Some(id)
+                                || task.done
+                                || task.date.is_some_and(|date| {
+                                    date < now.date()
+                                        || (date == now.date()
+                                            && task.time < now.format("%H:%M").to_string())
+                                }))
+                    });
+                    for mut task in replacement {
+                        if task.routine.is_some() {
+                            task.id = id;
+                            task.date = original.date;
+                        } else {
+                            task.routine_id = Some(id);
+                            if self.tasks.iter().any(|existing| {
+                                existing.routine_id == Some(id)
+                                    && existing.date == task.date
+                                    && existing.time == task.time
+                            }) {
+                                continue;
+                            }
+                        }
+                        self.tasks.push(task);
+                    }
+                    self.tasks
+                        .sort_by(|a, b| a.date.cmp(&b.date).then(a.time.cmp(&b.time)));
+                }
+            }
             self.completing_tasks.clear();
             self.hovered_task = None;
             self.task_menu_open = None;
             self.persist_tasks();
             self.editor_open = false;
+            self.editor = None;
             self.date_picker_open = false;
             self.editor_error = None;
             return;
@@ -943,9 +1104,8 @@ impl Planner {
             self.filters_open = false;
             return;
         }
-        if self.task_menu_open.is_some() && key == "escape" {
-            self.task_menu_open = None;
-            self.task_menu_position = None;
+        if (self.task_menu_open.is_some() || self.theme_menu_open.is_some()) && key == "escape" {
+            self.close_action_menu(cx);
             return;
         }
         if self.settings_open && self.active_field != Field::Profile {
@@ -1255,19 +1415,280 @@ impl Planner {
     }
 
     fn set_theme_mode(&mut self, mode: preferences::ThemeMode, system_dark: bool) {
+        self.theme_draft = None;
         let mut prefs = preferences::Preferences {
             profile_name: self.profile_name.clone(),
             theme_mode: self.theme_mode,
             dark: self.dark,
             widget_corner: preference_from_widget_position(self.widget_position).into(),
             widget_always_on_top: self.widget_always_on_top,
+            custom_themes: self.custom_themes.clone(),
+            active_custom_theme: self.active_custom_theme,
+            active_theme_snapshot: self.active_theme_snapshot.clone(),
         };
         prefs.set_theme_mode(mode, system_dark);
-        if self.theme_mode != mode || self.dark != prefs.dark {
+        if self.theme_mode != mode || self.dark != prefs.dark || self.active_custom_theme.is_some()
+        {
             self.theme_mode = mode;
             self.dark = prefs.dark;
+            self.active_custom_theme = None;
+            self.active_theme_snapshot = None;
             self.persist_preferences();
         }
+    }
+
+    fn open_theme_editor(&mut self, theme: Option<themes::CustomTheme>, cx: &mut Context<Self>) {
+        let draft = theme.unwrap_or_else(|| themes::CustomTheme {
+            id: uuid::Uuid::new_v4(),
+            name: "Novo tema".into(),
+            base: self.theme_mode,
+            colors: Default::default(),
+        });
+        self.theme_color_selected = themes::ROLES[0].key;
+        let color = themes::ROLES[0].value(&draft, self.dark);
+        self.theme_hsv = themes::rgb_to_hsv(color, self.theme_hsv);
+        self.theme_name_input
+            .update(cx, |input, cx| input.emplace(&draft.name, cx));
+        self.theme_color_programmatic += 1;
+        self.theme_color_input
+            .update(cx, |input, cx| input.emplace(&format!("#{color:06X}"), cx));
+        self.theme_draft = Some(draft);
+        self.theme_error = None;
+        cx.notify();
+    }
+
+    fn pick_theme_color(&mut self, position: Point<Pixels>, wheel: bool, cx: &mut Context<Self>) {
+        let bounds = if wheel {
+            self.theme_wheel_bounds.get()
+        } else {
+            self.theme_brightness_bounds.get()
+        };
+        if wheel {
+            let x = ((position.x - bounds.origin.x) / bounds.size.width) * 2. - 1.;
+            let y = ((position.y - bounds.origin.y) / bounds.size.height) * 2. - 1.;
+            self.theme_hsv.0 = y.atan2(x).rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU;
+            self.theme_hsv.1 = (x * x + y * y).sqrt().min(1.);
+        } else {
+            self.theme_hsv.2 =
+                (1. - (position.y - bounds.origin.y) / bounds.size.height).clamp(0., 1.);
+        }
+        let color = themes::hsv_to_rgb(self.theme_hsv.0, self.theme_hsv.1, self.theme_hsv.2);
+        if let Some(draft) = &mut self.theme_draft {
+            if let Some(role) = themes::ROLES
+                .iter()
+                .find(|role| role.key == self.theme_color_selected)
+            {
+                role.set(draft, color);
+            }
+        }
+        self.theme_color_programmatic += 1;
+        self.theme_color_input
+            .update(cx, |input, cx| input.emplace(&format!("#{color:06X}"), cx));
+        self.theme_error = None;
+        cx.notify();
+    }
+
+    fn theme_color_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let wheel_bounds = self.theme_wheel_bounds.clone();
+        let brightness_bounds = self.theme_brightness_bounds.clone();
+        let (hue, saturation, value) = self.theme_hsv;
+        let wheel = canvas(
+            move |bounds, _, _| wheel_bounds.set(bounds),
+            move |bounds, _, window, _| {
+                let step = 4.;
+                let cells = 42;
+                for row in 0..cells {
+                    for column in 0..cells {
+                        let x = (column as f32 + 0.5) * step / 84. - 1.;
+                        let y = (row as f32 + 0.5) * step / 84. - 1.;
+                        let radius = (x * x + y * y).sqrt();
+                        if radius > 1. {
+                            continue;
+                        }
+                        let h =
+                            y.atan2(x).rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU;
+                        let color = themes::hsv_to_rgb(h, radius, 1.);
+                        window.paint_quad(
+                            PaintQuad::new(Bounds::new(
+                                bounds.origin
+                                    + point(px(column as f32 * step), px(row as f32 * step)),
+                                size(px(step + 0.2), px(step + 0.2)),
+                            ))
+                            .background(gpui::rgb(color)),
+                        );
+                    }
+                }
+                let angle = hue * std::f32::consts::TAU;
+                let center = bounds.origin
+                    + point(
+                        px(84. + angle.cos() * saturation * 84.),
+                        px(84. + angle.sin() * saturation * 84.),
+                    );
+                window.paint_quad(
+                    PaintQuad::new(Bounds::centered_at(center, size(px(12.), px(12.))))
+                        .background(gpui::rgb(themes::hsv_to_rgb(hue, saturation, value)))
+                        .corner_radii(px(6.))
+                        .border_widths(px(2.))
+                        .border_color(gpui::rgb(0xFFFFFF)),
+                );
+            },
+        )
+        .size_full();
+        let brightness = canvas(
+            move |bounds, _, _| brightness_bounds.set(bounds),
+            move |bounds, _, window, _| {
+                for row in 0..42 {
+                    let level = 1. - row as f32 / 41.;
+                    window.paint_quad(
+                        PaintQuad::new(Bounds::new(
+                            bounds.origin + point(px(0.), px(row as f32 * 4.)),
+                            size(bounds.size.width, px(4.2)),
+                        ))
+                        .background(gpui::rgb(themes::hsv_to_rgb(hue, saturation, level))),
+                    );
+                }
+                window.paint_quad(
+                    PaintQuad::new(Bounds::new(
+                        bounds.origin + point(px(0.), px((1. - value) * 164.)),
+                        size(bounds.size.width, px(4.)),
+                    ))
+                    .background(gpui::rgb(0xFFFFFF)),
+                );
+            },
+        )
+        .size_full();
+        let wheel_release = cx.entity().downgrade();
+        let brightness_release = wheel_release.clone();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .h(px(174.))
+            .child(
+                div()
+                    .id("theme-wheel")
+                    .size(px(168.))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            this.theme_drag_wheel = Some(true);
+                            this.pick_theme_color(event.position, true, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                        if event.dragging() && this.theme_drag_wheel == Some(true) {
+                            this.pick_theme_color(event.position, true, cx);
+                        }
+                    }))
+                    .on_mouse_up_all(move |event: &MouseUpEvent, phase, _, _, cx| {
+                        if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                            let _ =
+                                wheel_release.update(cx, |this, _| this.theme_drag_wheel = None);
+                        }
+                    })
+                    .child(wheel),
+            )
+            .child(
+                div()
+                    .id("theme-brightness")
+                    .w(px(20.))
+                    .h(px(168.))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            this.theme_drag_wheel = Some(false);
+                            this.pick_theme_color(event.position, false, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                        if event.dragging() && this.theme_drag_wheel == Some(false) {
+                            this.pick_theme_color(event.position, false, cx);
+                        }
+                    }))
+                    .on_mouse_up_all(move |event: &MouseUpEvent, phase, _, _, cx| {
+                        if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                            let _ = brightness_release
+                                .update(cx, |this, _| this.theme_drag_wheel = None);
+                        }
+                    })
+                    .child(brightness),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(0xA5ABB4))
+                    .child("Brilho"),
+            )
+    }
+
+    fn save_custom_theme(&mut self, apply: bool, cx: &mut Context<Self>) {
+        if !self.preferences_writable {
+            self.theme_error =
+                Some("Não foi possível salvar as preferências neste dispositivo.".into());
+            cx.notify();
+            return;
+        }
+        let name = self.theme_name_input.read(cx).as_str().trim().to_string();
+        let value = self
+            .theme_color_input
+            .read(cx)
+            .as_str()
+            .trim()
+            .trim_start_matches('#');
+        if name.is_empty() {
+            self.theme_error = Some("Informe um nome para o tema.".into());
+            cx.notify();
+            return;
+        }
+        if value.len() != 6 || u32::from_str_radix(value, 16).is_err() {
+            self.theme_error = Some("Informe uma cor hexadecimal válida, como #AABBCC.".into());
+            cx.notify();
+            return;
+        }
+        if let Some(mut theme) = self.theme_draft.take() {
+            let previous_themes = self.custom_themes.clone();
+            let previous_active = self.active_custom_theme;
+            let previous_snapshot = self.active_theme_snapshot.clone();
+            let previous_mode = self.theme_mode;
+            theme.name = name;
+            let draft = theme.clone();
+            if apply {
+                self.theme_mode = theme.base;
+                self.active_custom_theme = Some(theme.id);
+                self.active_theme_snapshot = None;
+            } else if self.active_custom_theme == Some(theme.id) {
+                self.active_theme_snapshot = self.active_theme_snapshot.clone().or_else(|| {
+                    self.custom_themes
+                        .iter()
+                        .find(|item| item.id == theme.id)
+                        .cloned()
+                });
+            }
+            if let Some(existing) = self
+                .custom_themes
+                .iter_mut()
+                .find(|item| item.id == theme.id)
+            {
+                *existing = theme;
+            } else {
+                self.custom_themes.push(theme);
+            }
+            self.theme_error = None;
+            self.persist_preferences();
+            if let Some(error) = self.preferences_error.clone() {
+                self.custom_themes = previous_themes;
+                self.active_custom_theme = previous_active;
+                self.active_theme_snapshot = previous_snapshot;
+                self.theme_mode = previous_mode;
+                self.theme_draft = Some(draft);
+                self.theme_error = Some(error);
+            }
+        }
+        cx.notify();
     }
     fn set_theme(
         &mut self,
@@ -1408,13 +1829,13 @@ impl Planner {
             cx.notify();
         }
     }
-    fn toggle_startup(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn set_startup(&mut self, enabled: bool, cx: &mut Context<Self>) {
         #[cfg(windows)]
         {
-            let result = if self.startup_enabled {
-                startup::unregister()
-            } else {
+            let result = if enabled {
                 startup::register()
+            } else {
+                startup::unregister()
             };
             match result {
                 Ok(()) => match startup::is_registered() {
@@ -1429,13 +1850,8 @@ impl Planner {
         }
         cx.notify();
     }
-    fn toggle_widget_always_on_top(
-        &mut self,
-        _: &ClickEvent,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.widget_always_on_top = !self.widget_always_on_top;
+    fn set_widget_always_on_top(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.widget_always_on_top = enabled;
         #[cfg(windows)]
         if self.widget_hwnd != 0 {
             set_native_window_topmost(
@@ -1655,13 +2071,41 @@ impl Planner {
             return;
         }
         if self.task_menu_open == Some(index) {
-            self.task_menu_open = None;
-            self.task_menu_position = None;
+            self.close_action_menu(cx);
         } else {
             self.filters_open = false;
             self.task_menu_open = Some(index);
             self.task_menu_position = Some(event.position());
+            self.theme_menu_open = None;
+            self.action_menu_closing = false;
+            self.action_menu_revision = self.action_menu_revision.wrapping_add(1);
         }
+        cx.notify();
+    }
+
+    fn close_action_menu(&mut self, cx: &mut Context<Self>) {
+        if self.action_menu_closing {
+            return;
+        }
+        self.action_menu_closing = true;
+        self.action_menu_revision = self.action_menu_revision.wrapping_add(1);
+        let revision = self.action_menu_revision;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(StdDuration::from_millis(220))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.action_menu_closing && this.action_menu_revision == revision {
+                    this.task_menu_open = None;
+                    this.task_menu_position = None;
+                    this.theme_menu_open = None;
+                    this.theme_menu_position = None;
+                    this.action_menu_closing = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -1672,7 +2116,20 @@ impl Planner {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.remove_task_at(index);
+        if let Some(task) = self.tasks.get(index).filter(|task| task.routine.is_some()) {
+            let id = task.id;
+            let response =
+                task_cli::handle(&mut self.tasks, task_cli::Command::DeleteRoutine { id });
+            if response.ok {
+                self.completing_tasks.clear();
+                self.hovered_task = None;
+                self.persist_tasks();
+            } else {
+                self.persistence_error = response.error;
+            }
+        } else {
+            self.remove_task_at(index);
+        }
         self.task_menu_open = None;
         self.task_menu_position = None;
         cx.notify();
@@ -1704,31 +2161,116 @@ impl Focusable for Planner {
 
 impl Render for Planner {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_theme = self
+            .theme_draft
+            .as_ref()
+            .or(self.active_theme_snapshot.as_ref())
+            .or_else(|| {
+                self.active_custom_theme
+                    .and_then(|id| self.custom_themes.iter().find(|theme| theme.id == id))
+            });
+        themes::activate(active_theme);
         let system_dark = matches!(
             window.appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
-        if self.theme_mode == preferences::ThemeMode::System {
-            self.dark = self.theme_mode.resolve_dark(system_dark);
-        }
+        let effective_mode = self
+            .theme_draft
+            .as_ref()
+            .map(|theme| theme.base)
+            .unwrap_or(self.theme_mode);
+        self.dark = effective_mode.resolve_dark(system_dark);
         let dark = self.dark;
+        let purple = effective_mode == preferences::ThemeMode::MidnightPurple;
         let width = window.bounds().size.width.to_f64() as f32;
         let drawer = width < 760.;
         let today = Local::now().date_naive();
         let now = Local::now().format("%H:%M").to_string();
-        let bg = if dark { rgb(0x101214) } else { rgb(0xF5F6F7) };
-        let panel = if dark { rgb(0x1B1E22) } else { rgb(0xFFFFFF) };
-        let raised = if dark { rgb(0x24282D) } else { rgb(0xF0F1F3) };
-        let hover = if dark { rgb(0x2E3339) } else { rgb(0xE7E9EC) };
-        let border = if dark { rgb(0x383D44) } else { rgb(0xD9DDE2) };
-        let strong = if dark { rgb(0x545B65) } else { rgb(0xC8CDD4) };
-        let fg = if dark { rgb(0xECEEF1) } else { rgb(0x22252A) };
-        let muted = if dark { rgb(0xA5ABB4) } else { rgb(0x666D77) };
-        let disabled = if dark { rgb(0x747B84) } else { rgb(0x858B94) };
-        let cta = if dark { rgb(0xE3E6EA) } else { rgb(0xE2E5E9) };
+        let bg = if purple {
+            rgb(0x100D1A)
+        } else if dark {
+            rgb(0x101214)
+        } else {
+            rgb(0xF5F6F7)
+        };
+        let panel = if purple {
+            rgb(0x1C172B)
+        } else if dark {
+            rgb(0x1B1E22)
+        } else {
+            rgb(0xFFFFFF)
+        };
+        let raised = if purple {
+            rgb(0x29213D)
+        } else if dark {
+            rgb(0x24282D)
+        } else {
+            rgb(0xF0F1F3)
+        };
+        let hover = if purple {
+            rgb(0x382D51)
+        } else if dark {
+            rgb(0x2E3339)
+        } else {
+            rgb(0xE7E9EC)
+        };
+        let border = if purple {
+            rgb(0x473A60)
+        } else if dark {
+            rgb(0x383D44)
+        } else {
+            rgb(0xD9DDE2)
+        };
+        let strong = if purple {
+            rgb(0x786298)
+        } else if dark {
+            rgb(0x545B65)
+        } else {
+            rgb(0xC8CDD4)
+        };
+        let fg = if purple {
+            rgb(0xF0EBFA)
+        } else if dark {
+            rgb(0xECEEF1)
+        } else {
+            rgb(0x22252A)
+        };
+        let muted = if purple {
+            rgb(0xB5AAC8)
+        } else if dark {
+            rgb(0xA5ABB4)
+        } else {
+            rgb(0x666D77)
+        };
+        let disabled = if purple {
+            rgb(0x887C9B)
+        } else if dark {
+            rgb(0x747B84)
+        } else {
+            rgb(0x858B94)
+        };
+        let cta = if purple {
+            rgb(0xD5C3F4)
+        } else if dark {
+            rgb(0xE3E6EA)
+        } else {
+            rgb(0xE2E5E9)
+        };
         let cta_text = if dark { rgb(0x17191C) } else { rgb(0x23262B) };
-        let cta_hover = if dark { rgb(0xF2F3F5) } else { rgb(0xD6DBE1) };
-        let cta_pressed = if dark { rgb(0xD6DBE1) } else { rgb(0xC8CDD4) };
+        let cta_hover = if purple {
+            rgb(0xE6D8FF)
+        } else if dark {
+            rgb(0xF2F3F5)
+        } else {
+            rgb(0xD6DBE1)
+        };
+        let cta_pressed = if purple {
+            rgb(0xBEA7E5)
+        } else if dark {
+            rgb(0xD6DBE1)
+        } else {
+            rgb(0xC8CDD4)
+        };
         let accent = cta;
         let space_color = |_space: Space| strong;
         let page_title = "Tarefas";
@@ -1810,13 +2352,31 @@ impl Render for Planner {
                 let title_color = if task.done { disabled } else { fg };
                 let task_hovered = self.hovered_task == Some(idx);
                 let card_background = if is_next {
-                    if dark { rgb(0x26302A) } else { rgb(0xEDF4EF) }
+                    if purple {
+                        rgb(0x302344)
+                    } else if dark {
+                        rgb(0x26302A)
+                    } else {
+                        rgb(0xEDF4EF)
+                    }
                 } else {
                     panel
                 };
                 let card_hover_background = hover;
-                let next_border = if dark { rgb(0x50695A) } else { rgb(0xB9CCBF) };
-                let next_accent = if dark { rgb(0x9DD1AF) } else { rgb(0x39734C) };
+                let next_border = if purple {
+                    rgb(0x786098)
+                } else if dark {
+                    rgb(0x50695A)
+                } else {
+                    rgb(0xB9CCBF)
+                };
+                let next_accent = if purple {
+                    rgb(0xD2B8F2)
+                } else if dark {
+                    rgb(0x9DD1AF)
+                } else {
+                    rgb(0x39734C)
+                };
                 let category = if task.space == Space::Personal {
                     "PESSOAL"
                 } else {
@@ -1994,7 +2554,13 @@ impl Render for Planner {
                                                 this.toggle_task_menu(idx, e, w, cx);
                                                 cx.stop_propagation();
                                             }))
-                                            .child("···"),
+                                            .child(action_menu_dots(
+                                                format!("task-{idx}"),
+                                                self.task_menu_open == Some(idx),
+                                                self.action_menu_closing,
+                                                self.action_menu_revision,
+                                                muted,
+                                            )),
                                     ),
                             ),
                     )
@@ -2300,12 +2866,14 @@ impl Render for Planner {
             .flex()
             .flex_col()
             .px(px(if drawer { 18. } else { 32. }))
-            .py(px(30.))
+            .pt(px(22.))
+            .pb(px(30.))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .mb(px(8.))
                     .child(
                         text(page_title)
                             .text_color(fg)
@@ -2576,7 +3144,7 @@ impl Render for Planner {
                 div()
                     .id("task-filter-popover")
                     .absolute()
-                    .top(px(112.))
+                    .top(titlebar::TITLEBAR_HEIGHT + px(68.))
                     .right(px(if drawer { 67. } else { 81. }))
                     .w(px(256.))
                     .rounded(px(12.))
@@ -2825,6 +3393,11 @@ impl Render for Planner {
         let planner = cx.entity();
         let keyboard_action = move |action, window: &mut Window, cx: &mut App| {
             let _ = planner.update(cx, |this, cx| match action {
+                titlebar::TitlebarKeyboardAction::ToggleMenu => {
+                    this.navigation_open = !this.navigation_open;
+                    this.navigation_hovered = None;
+                    cx.notify();
+                }
                 titlebar::TitlebarKeyboardAction::Settings => this.open_settings(window, cx),
                 titlebar::TitlebarKeyboardAction::Minimize => {
                     this.window_control(WindowControlAction::Minimize, window, cx)
@@ -2840,6 +3413,44 @@ impl Render for Planner {
         let titlebar = titlebar::titlebar(
             maximized,
             dark,
+            purple,
+            window.bounds().size.width,
+            self.navigation_open,
+            self.current_page,
+            self.navigation_indicator_from,
+            self.navigation_indicator_position.clone(),
+            self.navigation_animation_version,
+            self.navigation_hovered,
+            cx.listener(|this, _, _, cx| {
+                this.navigation_open = !this.navigation_open;
+                this.navigation_hovered = None;
+                cx.notify();
+            }),
+            cx.listener(|this, page: &titlebar::NavigationPage, _, cx| {
+                if this.current_page != *page {
+                    this.navigation_indicator_from = this.navigation_indicator_position.get();
+                    this.navigation_animation_version =
+                        this.navigation_animation_version.wrapping_add(1);
+                    this.current_page = *page;
+                }
+                this.filters_open = false;
+                this.task_menu_open = None;
+                this.theme_menu_open = None;
+                cx.notify();
+            }),
+            cx.listener(|this, change: &(titlebar::NavigationPage, bool), _, cx| {
+                let next = if change.1 {
+                    Some(change.0)
+                } else if this.navigation_hovered == Some(change.0) {
+                    None
+                } else {
+                    this.navigation_hovered
+                };
+                if this.navigation_hovered != next {
+                    this.navigation_hovered = next;
+                    cx.notify();
+                }
+            }),
             settings_click,
             minimize_click,
             maximize_click,
@@ -2869,7 +3480,289 @@ impl Render for Planner {
                 }
             }));
         root = root.child(titlebar);
-        root = root.child(content);
+        root = root.child(match self.current_page {
+            titlebar::NavigationPage::Tasks => content.into_any_element(),
+            titlebar::NavigationPage::Routines => {
+                let routines: Vec<_> = self
+                    .tasks
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, task)| {
+                        task.routine.as_ref().map(|routine| (index, task, routine))
+                    })
+                    .collect();
+                let empty = routines.is_empty();
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .px(px(32.))
+                    .pt(px(28.))
+                    .pb(px(24.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(18.))
+                    .child(
+                        div()
+                            .text_size(px(24.))
+                            .font_weight(FontWeight::BOLD)
+                            .child("Rotinas"),
+                    )
+                    .child(
+                        div().text_size(px(13.)).text_color(muted).child(
+                            "Gerencie as tarefas criadas automaticamente pelas suas rotinas.",
+                        ),
+                    )
+                    .child(
+                        div()
+                            .id("routines-list")
+                            .flex_1()
+                            .min_h(px(0.))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.))
+                            .when(empty, |element| {
+                                element.child(
+                                    div()
+                                        .p(px(24.))
+                                        .rounded(px(10.))
+                                        .border_1()
+                                        .border_color(border)
+                                        .bg(panel)
+                                        .text_color(muted)
+                                        .text_size(px(13.))
+                                        .child("Nenhuma rotina cadastrada."),
+                                )
+                            })
+                            .children(routines.into_iter().map(|(index, task, routine)| {
+                                let days = ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"]
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(|(day, label)| {
+                                        routine.weekdays.contains(&(day as u32)).then_some(*label)
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                let schedule = if routine.end == task.time {
+                                    format!(
+                                        "Todos os dias selecionados às {} · {}",
+                                        task.time, days
+                                    )
+                                } else {
+                                    format!(
+                                        "{} às {} · a cada {} min · {}",
+                                        task.time, routine.end, routine.interval, days
+                                    )
+                                };
+                                div()
+                                    .w_full()
+                                    .p(px(16.))
+                                    .rounded(px(10.))
+                                    .border_1()
+                                    .border_color(border)
+                                    .bg(panel)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.))
+                                    .child(
+                                        div()
+                                            .min_w(px(0.))
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(15.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(task.title.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .text_color(muted)
+                                                    .child(format!("ID: {}", task.id)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .text_color(muted)
+                                                    .child(schedule),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "routine-menu-button-{}",
+                                                task.id
+                                            )))
+                                            .size(px(34.))
+                                            .rounded(px(7.))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(16.))
+                                            .text_color(muted)
+                                            .hover(move |style| style.bg(hover))
+                                            .on_click(cx.listener(
+                                                move |this, event: &ClickEvent, _, cx| {
+                                                    if this.task_menu_open == Some(index) {
+                                                        this.close_action_menu(cx);
+                                                    } else {
+                                                        this.task_menu_open = Some(index);
+                                                        this.task_menu_position =
+                                                            Some(event.position());
+                                                        this.theme_menu_open = None;
+                                                        this.action_menu_closing = false;
+                                                        this.action_menu_revision = this.action_menu_revision.wrapping_add(1);
+                                                    }
+                                                    cx.stop_propagation();
+                                                    cx.notify();
+                                                },
+                                            ))
+                                            .child(action_menu_dots(
+                                                format!("routine-{}", task.id),
+                                                self.task_menu_open == Some(index),
+                                                self.action_menu_closing,
+                                                self.action_menu_revision,
+                                                muted,
+                                            )),
+                                    )
+                            })),
+                    )
+                    .into_any_element()
+            }
+            titlebar::NavigationPage::Editor => {
+                let button = |id: &'static str, label: &'static str| {
+                    div().id(id).cursor_pointer().px(px(14.)).py(px(9.))
+                        .rounded(px(7.)).bg(raised).hover(move |style| style.bg(hover))
+                        .text_color(fg).text_size(px(13.)).child(label)
+                };
+                let mut page = div().flex_1().min_h(px(0.)).px(px(32.)).pt(px(28.))
+                    .pb(px(24.)).flex().flex_col().gap(px(16.))
+                    .child(div().text_size(px(24.)).font_weight(FontWeight::BOLD).child("Editor de temas"));
+                if let Some(draft) = self.theme_draft.clone() {
+                    let selected = self.theme_color_selected;
+                    let selected_name = themes::ROLES.iter().find(|role| role.key == selected)
+                        .map(|role| role.label).unwrap_or("Cor");
+                    page = page
+                        .child(div().text_color(muted).text_size(px(13.))
+                            .child("Selecione uma cor na roda ou digite o valor hexadecimal. A prévia aparece enquanto você edita."))
+                        .child(div().flex().gap(px(14.)).items_center()
+                            .child(div().w(px(240.)).h(px(38.)).px(px(10.)).rounded(px(7.)).border_1().border_color(border).bg(panel).overflow_hidden()
+                                .flex().items_center().child(text_input("theme-name").state(self.theme_name_input.downgrade())
+                                    .placeholder("Nome do tema").placeholder_color(muted).caret_color(rgb_to_hsla(fg))
+                                    .w_full().h(px(22.)).min_h_auto().whitespace_nowrap().text_size(px(13.)).text_color(fg)))
+                            .child(div().text_size(px(13.)).text_color(muted).child(selected_name))
+                            .child(div().w(px(115.)).h(px(38.)).px(px(10.)).rounded(px(7.)).border_1().border_color(border).bg(panel).overflow_hidden()
+                                .flex().items_center().child(text_input("theme-color").state(self.theme_color_input.downgrade())
+                                    .placeholder("#RRGGBB").placeholder_color(muted).caret_color(rgb_to_hsla(fg))
+                                    .w_full().h(px(22.)).min_h_auto().whitespace_nowrap().text_size(px(13.)).text_color(fg)))
+                            .child(button("theme-reset-color", "Restaurar cor").on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(role) = themes::ROLES.iter().find(|role| role.key == this.theme_color_selected) {
+                                    if let Some(draft) = &mut this.theme_draft {
+                                        let value = role.default_value(draft, this.dark);
+                                        role.reset(draft);
+                                        this.theme_hsv = themes::rgb_to_hsv(value, this.theme_hsv);
+                                        this.theme_color_programmatic += 1;
+                                        this.theme_color_input.update(cx, |input, cx| input.emplace(&format!("#{value:06X}"), cx));
+                                        this.theme_error = None;
+                                        cx.notify();
+                                    }
+                                }
+                            }))))
+                        .children(self.theme_error.clone().map(|error| div().text_size(px(12.)).text_color(rgb(0xA43D2B)).child(error)))
+                        .child(self.theme_color_picker(cx))
+                        .child(div().id("theme-colors").flex_1().min_h(px(0.)).overflow_y_scroll()
+                            .flex().flex_wrap().gap(px(9.))
+                            .children(themes::ROLES.iter().map(|role| {
+                                let value = role.value(&draft, dark);
+                                let key = role.key;
+                                div().id(SharedString::from(format!("theme-color-{key}")))
+                                    .w(px(150.)).h(px(76.)).p(px(6.)).rounded(px(7.)).border_1()
+                                    .border_color(if key == selected { strong } else { border })
+                                    .bg(panel).cursor_pointer().flex().flex_col().gap(px(4.))
+                                    .child(div().h(px(34.)).w_full().rounded(px(4.)).bg(gpui::rgb(value)))
+                                    .child(div().text_size(px(11.)).text_color(muted).child(role.label))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.theme_color_selected = key;
+                                        let value = this.theme_draft.as_ref().map(|theme| role.value(theme, this.dark)).unwrap_or(role.defaults[0]);
+                                        this.theme_hsv = themes::rgb_to_hsv(value, this.theme_hsv);
+                                        this.theme_color_programmatic += 1;
+                                        this.theme_color_input.update(cx, |input, cx| input.emplace(&format!("#{value:06X}"), cx));
+                                        this.theme_error = None;
+                                        cx.notify();
+                                    }))
+                            })))
+                        .child(div().flex().justify_end().gap(px(10.))
+                            .child(button("theme-cancel", "Cancelar").on_click(cx.listener(|this, _, _, cx| {
+                                this.theme_draft = None;
+                                this.theme_error = None;
+                                cx.notify();
+                            })))
+                            .child(button("theme-save-only", "Salvar").on_click(cx.listener(|this, _, _, cx| this.save_custom_theme(false, cx))))
+                            .child(button("theme-save", "Salvar e aplicar").on_click(cx.listener(|this, _, _, cx| this.save_custom_theme(true, cx)))))
+                } else {
+                    page = page.child(div().text_size(px(13.)).text_color(muted)
+                            .child("Crie e personalize seus próprios temas."))
+                        .child(button("theme-new", "Criar tema").on_click(cx.listener(|this, _, _, cx| this.open_theme_editor(None, cx))))
+                        .child(div().id("custom-themes-list").flex_1().min_h(px(0.)).overflow_y_scroll().flex().flex_col().gap(px(10.))
+                            .when(self.custom_themes.is_empty(), |element| element.child(div().p(px(20.)).text_color(muted).child("Nenhum tema criado ainda.")))
+                            .children(self.custom_themes.iter().cloned().map(|theme| {
+                                let id = theme.id;
+                                div().w_full().p(px(14.)).rounded(px(9.)).border_1().border_color(border).bg(panel)
+                                    .flex().items_center().justify_between().gap(px(12.))
+                                    .child(div().flex_1().text_size(px(14.)).child(theme.name))
+                                    .child(div().id(SharedString::from(format!("theme-menu-button-{id}")))
+                                        .size(px(34.)).rounded(px(7.)).cursor_pointer().flex().items_center().justify_center()
+                                        .text_size(px(16.)).text_color(muted).hover(move |style| style.bg(hover))
+                                        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                            if this.theme_menu_open == Some(id) {
+                                                this.close_action_menu(cx);
+                                            } else {
+                                                this.theme_menu_open = Some(id);
+                                                this.theme_menu_position = Some(event.position());
+                                                this.task_menu_open = None;
+                                                this.action_menu_closing = false;
+                                                this.action_menu_revision = this.action_menu_revision.wrapping_add(1);
+                                                cx.notify();
+                                            }
+                                            cx.stop_propagation();
+                                        })).child(action_menu_dots(format!("theme-{id}"), self.theme_menu_open == Some(id), self.action_menu_closing, self.action_menu_revision, muted)))
+                                    .children((self.active_custom_theme == Some(id) && self.active_theme_snapshot.is_some()).then(|| {
+                                        div().id(SharedString::from(format!("theme-update-{id}"))).cursor_pointer().px(px(12.)).py(px(8.))
+                                            .rounded(px(6.)).bg(raised).text_size(px(12.)).child("Aplicar edição")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.active_theme_snapshot = None;
+                                                if let Some(theme) = this.custom_themes.iter().find(|theme| theme.id == id) {
+                                                    this.theme_mode = theme.base;
+                                                }
+                                                this.persist_preferences();
+                                                cx.notify();
+                                            }))
+                                    }))
+                                    .child(settings_switch(SharedString::from(format!("theme-toggle-{id}")), "Aplicar tema", self.active_custom_theme == Some(id), dark,
+                                        cx.listener(move |this, checked: &bool, _, cx| {
+                                            if *checked {
+                                                this.active_custom_theme = Some(id);
+                                                this.active_theme_snapshot = None;
+                                                if let Some(theme) = this.custom_themes.iter().find(|theme| theme.id == id) {
+                                                    this.theme_mode = theme.base;
+                                                }
+                                                this.persist_preferences();
+                                            } else if this.active_custom_theme == Some(id) {
+                                                this.set_theme_mode(preferences::ThemeMode::Dark, false);
+                                            }
+                                            cx.notify();
+                                        })))
+                            })));
+                }
+                page.into_any_element()
+            },
+            _ => div().flex_1().min_h(px(0.)).into_any_element(),
+        });
         if let Some(filter_popover) = filter_popover {
             root = root.child(filter_popover);
         }
@@ -2970,7 +3863,7 @@ impl Render for Planner {
             root = root.child(editor_panel(
                 date_picker,
                 self.date_picker_open,
-                (window.bounds().size.height - px(32.)).max(px(200.)),
+                (window.bounds().size.height - titlebar::TITLEBAR_HEIGHT - px(32.)).max(px(200.)),
                 (window.bounds().size.width - px(48.))
                     .min(px(460.))
                     .max(px(200.)),
@@ -3069,9 +3962,7 @@ impl Render for Planner {
                     cx.stop_propagation();
                 });
                 let close_menu = cx.listener(|this, _, _, cx| {
-                    this.task_menu_open = None;
-                    this.task_menu_position = None;
-                    cx.notify();
+                    this.close_action_menu(cx);
                 });
                 let menu_width = px(132.);
                 let menu_height = px(70.);
@@ -3086,6 +3977,8 @@ impl Render for Planner {
                 };
                 let danger = if dark { rgb(0xF1A194) } else { rgb(0xA43D2B) };
                 let danger_hover = if dark { rgb(0x39231F) } else { rgb(0xFCEAE6) };
+                let closing = self.action_menu_closing;
+                let revision = self.action_menu_revision;
                 div()
                     .id(SharedString::from(format!("task-menu-{index}")))
                     .absolute()
@@ -3105,9 +3998,97 @@ impl Render for Planner {
                     .on_mouse_down_out(close_menu)
                     .child(task_menu_option("Editar", fg, hover, edit))
                     .child(task_menu_option("Excluir", danger, danger_hover, delete))
+                    .with_animation(
+                        SharedString::from(format!("action-menu-{revision}")),
+                        Animation::new(StdDuration::from_millis(220)).with_easing(ease_in_out),
+                        move |element, progress| {
+                            let visible = if closing { 1. - progress } else { progress };
+                            element.opacity(visible).top(top - px(6. * (1. - visible)))
+                        },
+                    )
             });
         if let Some(task_action_menu) = task_action_menu {
             root = root.child(task_action_menu);
+        }
+        if let Some((id, position)) = self
+            .theme_menu_open
+            .filter(|id| {
+                self.custom_themes.iter().any(|theme| theme.id == *id)
+                    && !self.editor_open
+                    && !self.settings_open
+            })
+            .zip(self.theme_menu_position)
+        {
+            let edit = cx.listener(move |this, _, _, cx| {
+                let theme = this
+                    .custom_themes
+                    .iter()
+                    .find(|theme| theme.id == id)
+                    .cloned();
+                this.theme_menu_open = None;
+                this.theme_menu_position = None;
+                if let Some(theme) = theme {
+                    this.open_theme_editor(Some(theme), cx);
+                }
+                cx.stop_propagation();
+            });
+            let delete = cx.listener(move |this, _, _, cx| {
+                this.theme_menu_open = None;
+                this.theme_menu_position = None;
+                this.custom_themes.retain(|theme| theme.id != id);
+                if this.active_custom_theme == Some(id) {
+                    this.set_theme_mode(preferences::ThemeMode::Dark, false);
+                } else {
+                    this.persist_preferences();
+                }
+                cx.stop_propagation();
+                cx.notify();
+            });
+            let close = cx.listener(|this, _, _, cx| this.close_action_menu(cx));
+            let menu_width = px(132.);
+            let menu_height = px(70.);
+            let bounds = window.bounds().size;
+            let left = (position.x - menu_width)
+                .max(px(8.))
+                .min((bounds.width - menu_width - px(8.)).max(px(8.)));
+            let top = if position.y + menu_height + px(8.) <= bounds.height {
+                position.y + px(4.)
+            } else {
+                (position.y - menu_height).max(px(8.))
+            };
+            let danger = if dark { rgb(0xF1A194) } else { rgb(0xA43D2B) };
+            let danger_hover = if dark { rgb(0x39231F) } else { rgb(0xFCEAE6) };
+            let closing = self.action_menu_closing;
+            let revision = self.action_menu_revision;
+            root = root.child(
+                div()
+                    .id(SharedString::from(format!("theme-menu-{id}")))
+                    .absolute()
+                    .left(left)
+                    .top(top)
+                    .w(menu_width)
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(border)
+                    .bg(raised)
+                    .shadow_lg()
+                    .p(px(5.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down_out(close)
+                    .child(task_menu_option("Editar", fg, hover, edit))
+                    .child(task_menu_option("Excluir", danger, danger_hover, delete))
+                    .with_animation(
+                        SharedString::from(format!("theme-action-menu-{revision}")),
+                        Animation::new(StdDuration::from_millis(220)).with_easing(ease_in_out),
+                        move |element, progress| {
+                            let visible = if closing { 1. - progress } else { progress };
+                            element.opacity(visible).top(top - px(6. * (1. - visible)))
+                        },
+                    ),
+            );
         }
         root
     }
@@ -3155,7 +4136,24 @@ impl Focusable for SettingsOverlay {
 impl Render for SettingsOverlay {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let planner = self.planner.read(cx);
+        themes::activate(
+            planner
+                .theme_draft
+                .as_ref()
+                .or(planner.active_theme_snapshot.as_ref())
+                .or_else(|| {
+                    planner
+                        .active_custom_theme
+                        .and_then(|id| planner.custom_themes.iter().find(|theme| theme.id == id))
+                }),
+        );
         let dark = planner.dark;
+        let purple = planner
+            .theme_draft
+            .as_ref()
+            .map(|theme| theme.base)
+            .unwrap_or(planner.theme_mode)
+            == preferences::ThemeMode::MidnightPurple;
         let startup_enabled = planner.startup_enabled;
         let startup_error = planner.startup_error.clone();
         let preferences_error = planner.preferences_error.clone();
@@ -3165,17 +4163,71 @@ impl Render for SettingsOverlay {
         let theme_mode = planner.theme_mode;
         let corner = planner.widget_position;
         let widget_always_on_top = planner.widget_always_on_top;
-        let panel = if dark { rgb(0x1B1E22) } else { rgb(0xFFFFFF) };
-        let raised = if dark { rgb(0x24282D) } else { rgb(0xF0F1F3) };
-        let hover = if dark { rgb(0x2E3339) } else { rgb(0xE7E9EC) };
-        let border = if dark { rgb(0x383D44) } else { rgb(0xD9DDE2) };
-        let strong = if dark { rgb(0xC8CDD4) } else { rgb(0xC8CDD4) };
-        let fg = if dark { rgb(0xECEEF1) } else { rgb(0x22252A) };
-        let muted = if dark { rgb(0xA5ABB4) } else { rgb(0x666D77) };
-        let cta = if dark { rgb(0xE3E6EA) } else { rgb(0xE2E5E9) };
+        let panel = if purple {
+            rgb(0x1C172B)
+        } else if dark {
+            rgb(0x1B1E22)
+        } else {
+            rgb(0xFFFFFF)
+        };
+        let raised = if purple {
+            rgb(0x29213D)
+        } else if dark {
+            rgb(0x24282D)
+        } else {
+            rgb(0xF0F1F3)
+        };
+        let hover = if purple {
+            rgb(0x382D51)
+        } else if dark {
+            rgb(0x2E3339)
+        } else {
+            rgb(0xE7E9EC)
+        };
+        let border = if purple {
+            rgb(0x473A60)
+        } else if dark {
+            rgb(0x383D44)
+        } else {
+            rgb(0xD9DDE2)
+        };
+        let strong = if purple { rgb(0xA58AC9) } else { rgb(0xC8CDD4) };
+        let fg = if purple {
+            rgb(0xF0EBFA)
+        } else if dark {
+            rgb(0xECEEF1)
+        } else {
+            rgb(0x22252A)
+        };
+        let muted = if purple {
+            rgb(0xB5AAC8)
+        } else if dark {
+            rgb(0xA5ABB4)
+        } else {
+            rgb(0x666D77)
+        };
+        let cta = if purple {
+            rgb(0xD5C3F4)
+        } else if dark {
+            rgb(0xE3E6EA)
+        } else {
+            rgb(0xE2E5E9)
+        };
         let cta_text = if dark { rgb(0x17191C) } else { rgb(0x23262B) };
-        let cta_hover = if dark { rgb(0xF2F3F5) } else { rgb(0xD6DBE1) };
-        let cta_pressed = if dark { rgb(0xD6DBE1) } else { rgb(0xC8CDD4) };
+        let cta_hover = if purple {
+            rgb(0xE6D8FF)
+        } else if dark {
+            rgb(0xF2F3F5)
+        } else {
+            rgb(0xD6DBE1)
+        };
+        let cta_pressed = if purple {
+            rgb(0xBEA7E5)
+        } else if dark {
+            rgb(0xD6DBE1)
+        } else {
+            rgb(0xC8CDD4)
+        };
         let narrow_settings = window.bounds().size.width < px(560.);
         let header_left = if narrow_settings { px(20.) } else { px(70.) };
         let body_gutter = if narrow_settings { px(12.) } else { px(35.) };
@@ -3207,10 +4259,12 @@ impl Render for SettingsOverlay {
         let theme_system_entity = self.planner.clone();
         let theme_light_entity = self.planner.clone();
         let theme_dark_entity = self.planner.clone();
+        let theme_purple_entity = self.planner.clone();
         let corner_top_left = self.planner.clone();
         let corner_top_right = self.planner.clone();
         let corner_bottom_left = self.planner.clone();
         let corner_bottom_right = self.planner.clone();
+        let corner_extra = self.planner.clone();
         let startup_entity = self.planner.clone();
         let always_on_top_entity = self.planner.clone();
         let close_entity = self.planner.clone();
@@ -3298,7 +4352,8 @@ impl Render for SettingsOverlay {
                         .child(settings_choice(
                             "theme-system",
                             "Sistema",
-                            theme_mode == preferences::ThemeMode::System,
+                            theme_mode == preferences::ThemeMode::System
+                                && planner.active_custom_theme.is_none(),
                             raised,
                             hover,
                             border,
@@ -3327,7 +4382,8 @@ impl Render for SettingsOverlay {
                         .child(settings_choice(
                             "theme-light",
                             "Claro",
-                            theme_mode == preferences::ThemeMode::Light,
+                            theme_mode == preferences::ThemeMode::Light
+                                && planner.active_custom_theme.is_none(),
                             raised,
                             hover,
                             border,
@@ -3356,7 +4412,8 @@ impl Render for SettingsOverlay {
                         .child(settings_choice(
                             "theme-dark",
                             "Escuro",
-                            theme_mode == preferences::ThemeMode::Dark,
+                            theme_mode == preferences::ThemeMode::Dark
+                                && planner.active_custom_theme.is_none(),
                             raised,
                             hover,
                             border,
@@ -3381,6 +4438,36 @@ impl Render for SettingsOverlay {
                                     );
                                 });
                             },
+                        ))
+                        .child(settings_choice(
+                            "theme-midnight-purple",
+                            "Midnight Purple",
+                            theme_mode == preferences::ThemeMode::MidnightPurple
+                                && planner.active_custom_theme.is_none(),
+                            raised,
+                            hover,
+                            border,
+                            strong,
+                            fg,
+                            false,
+                            false,
+                            0,
+                            |_, _, _| {},
+                            move |event, window, cx| {
+                                let system_dark = matches!(
+                                    window.appearance(),
+                                    WindowAppearance::Dark | WindowAppearance::VibrantDark
+                                );
+                                let _ = theme_purple_entity.update(cx, |planner, cx| {
+                                    planner.set_theme(
+                                        preferences::ThemeMode::MidnightPurple,
+                                        system_dark,
+                                        event,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            },
                         )),
                 ),
             ))
@@ -3388,7 +4475,7 @@ impl Render for SettingsOverlay {
                 self.section == SettingsSection::Widget,
                 settings_card(
                     "Widget",
-                    "Escolha em qual canto aparece o resumo.",
+                    "Escolha onde aparece o resumo.",
                     panel,
                     border,
                     fg,
@@ -3502,6 +4589,64 @@ impl Render for SettingsOverlay {
                                         });
                                     },
                                 )),
+                        )
+                        .children(
+                            [
+                                [
+                                    (
+                                        "widget-top-center",
+                                        "Centro superior",
+                                        WidgetPosition::TopCenter,
+                                    ),
+                                    (
+                                        "widget-bottom-center",
+                                        "Centro inferior",
+                                        WidgetPosition::BottomCenter,
+                                    ),
+                                ],
+                                [
+                                    (
+                                        "widget-middle-left",
+                                        "Meio esquerdo",
+                                        WidgetPosition::MiddleLeft,
+                                    ),
+                                    (
+                                        "widget-middle-right",
+                                        "Meio direito",
+                                        WidgetPosition::MiddleRight,
+                                    ),
+                                ],
+                            ]
+                            .into_iter()
+                            .map(|row| {
+                                let planner = corner_extra.clone();
+                                div().flex().gap(px(8.)).children(row.into_iter().map(
+                                    move |(id, label, position)| {
+                                        let planner = planner.clone();
+                                        settings_choice(
+                                            id,
+                                            label,
+                                            corner == position,
+                                            raised,
+                                            hover,
+                                            border,
+                                            strong,
+                                            fg,
+                                            false,
+                                            false,
+                                            0,
+                                            |_, _, _| {},
+                                            move |event, window, cx| {
+                                                let _ = planner.update(cx, |planner, cx| {
+                                                    planner.set_widget_position(
+                                                        position, event, window, cx,
+                                                    )
+                                                });
+                                            },
+                                        )
+                                    },
+                                ))
+                            }),
                         ),
                 ),
             ))
@@ -3520,9 +4665,6 @@ impl Render for SettingsOverlay {
                         .gap(px(8.))
                         .children(cfg!(windows).then(|| {
                             div()
-                                .id("widget-always-on-top-settings")
-                                .tab_index(0)
-                                .cursor_pointer()
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -3530,32 +4672,25 @@ impl Render for SettingsOverlay {
                                 .bg(raised)
                                 .px(px(12.))
                                 .py(px(11.))
-                                .hover(move |style| style.bg(hover))
-                                .on_click(move |event, window, cx| {
-                                    let _ = always_on_top_entity.update(cx, |planner, cx| {
-                                        planner.toggle_widget_always_on_top(event, window, cx)
-                                    });
-                                })
                                 .child(
                                     text("Widget sempre no topo")
                                         .text_color(fg)
                                         .text_size(px(13.)),
                                 )
-                                .child(
-                                    text(if widget_always_on_top {
-                                        "Ativado"
-                                    } else {
-                                        "Desativado"
-                                    })
-                                    .text_color(muted)
-                                    .text_size(px(12.)),
-                                )
+                                .child(settings_switch(
+                                    "widget-always-on-top-settings",
+                                    "Widget sempre no topo",
+                                    widget_always_on_top,
+                                    dark,
+                                    move |enabled, _, cx| {
+                                        let _ = always_on_top_entity.update(cx, |planner, cx| {
+                                            planner.set_widget_always_on_top(*enabled, cx)
+                                        });
+                                    },
+                                ))
                         }))
                         .children(cfg!(windows).then(|| {
                             div()
-                                .id("windows-startup-settings")
-                                .tab_index(0)
-                                .cursor_pointer()
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -3563,26 +4698,22 @@ impl Render for SettingsOverlay {
                                 .bg(raised)
                                 .px(px(12.))
                                 .py(px(11.))
-                                .hover(move |style| style.bg(hover))
-                                .on_click(move |event, window, cx| {
-                                    let _ = startup_entity.update(cx, |planner, cx| {
-                                        planner.toggle_startup(event, window, cx)
-                                    });
-                                })
                                 .child(
                                     text("Iniciar com Windows")
                                         .text_color(fg)
                                         .text_size(px(13.)),
                                 )
-                                .child(
-                                    text(if startup_enabled {
-                                        "Ativado"
-                                    } else {
-                                        "Desativado"
-                                    })
-                                    .text_color(muted)
-                                    .text_size(px(12.)),
-                                )
+                                .child(settings_switch(
+                                    "windows-startup-settings",
+                                    "Iniciar com Windows",
+                                    startup_enabled,
+                                    dark,
+                                    move |enabled, _, cx| {
+                                        let _ = startup_entity.update(cx, |planner, cx| {
+                                            planner.set_startup(*enabled, cx)
+                                        });
+                                    },
+                                ))
                         })),
                 ),
             ))
@@ -3771,10 +4902,11 @@ impl Render for SettingsOverlay {
 
         div()
             .id("settings-blur-backdrop")
-            .size_full()
             .absolute()
-            .top(px(0.))
+            .top(titlebar::TITLEBAR_HEIGHT)
             .left(px(0.))
+            .right(px(0.))
+            .bottom(px(0.))
             .backdrop_blur(px(12.))
             .bg(rgba(0x00000030))
             .flex()
@@ -3949,15 +5081,26 @@ impl WidgetWindow {
         let scale = f64::from(scale_factor);
         let center_x = (f64::from(rect.left) + f64::from(rect.right)) / (2. * scale);
         let center_y = (f64::from(rect.top) + f64::from(rect.bottom)) / (2. * scale);
-        let display_center = self.display_bounds.center();
-        let right = center_x >= display_center.x.to_f64();
-        let bottom = center_y >= display_center.y.to_f64();
-        let position = match (right, bottom) {
-            (false, false) => WidgetPosition::TopLeft,
-            (true, false) => WidgetPosition::TopRight,
-            (false, true) => WidgetPosition::BottomLeft,
-            (true, true) => WidgetPosition::BottomRight,
-        };
+        let position = [
+            WidgetPosition::TopLeft,
+            WidgetPosition::TopCenter,
+            WidgetPosition::TopRight,
+            WidgetPosition::MiddleLeft,
+            WidgetPosition::MiddleRight,
+            WidgetPosition::BottomLeft,
+            WidgetPosition::BottomCenter,
+            WidgetPosition::BottomRight,
+        ]
+        .into_iter()
+        .min_by(|a, b| {
+            let distance = |position| {
+                let center = self.display_bounds.origin
+                    + widget_bounds(self.display_bounds.size, position).center();
+                (center.x.to_f64() - center_x).powi(2) + (center.y.to_f64() - center_y).powi(2)
+            };
+            distance(*a).total_cmp(&distance(*b))
+        })
+        .unwrap_or(WidgetPosition::BottomRight);
         let local = widget_bounds(self.display_bounds.size, position);
         let target = self.display_bounds.origin + local.origin;
         self.snap_animation = Some(WidgetSnap {
@@ -4008,6 +5151,17 @@ impl Render for WidgetWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Local::now().naive_local();
         let planner = self.planner.read(cx);
+        themes::activate(
+            planner
+                .theme_draft
+                .as_ref()
+                .or(planner.active_theme_snapshot.as_ref())
+                .or_else(|| {
+                    planner
+                        .active_custom_theme
+                        .and_then(|id| planner.custom_themes.iter().find(|theme| theme.id == id))
+                }),
+        );
         let position = planner.widget_position;
         let mut eligible: Vec<(usize, &Task)> = planner
             .tasks
@@ -4052,6 +5206,12 @@ impl Render for WidgetWindow {
             })
             .collect();
         let dark = planner.dark;
+        let purple = planner
+            .theme_draft
+            .as_ref()
+            .map(|theme| theme.base)
+            .unwrap_or(planner.theme_mode)
+            == preferences::ThemeMode::MidnightPurple;
         let hovered_control = planner.widget_hovered;
         if self.last_position != Some(position) {
             let local = widget_bounds(self.display_bounds.size, position);
@@ -4067,6 +5227,7 @@ impl Render for WidgetWindow {
         let widget = compact_widget(
             tasks,
             dark,
+            purple,
             hovered_control,
             cx.listener(|this, event: &MouseDownEvent, window, cx| {
                 if event.button != MouseButton::Left {
@@ -4446,6 +5607,116 @@ impl Render for SettingsTooltip {
     }
 }
 
+fn settings_switch(
+    id: impl Into<SharedString>,
+    label: &'static str,
+    checked: bool,
+    dark: bool,
+    on_change: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> BaseSwitch {
+    let id = id.into();
+    BaseSwitch::new(id.clone())
+        .aria_label(label)
+        .checked(checked)
+        .on_change(on_change)
+        .relative()
+        .w(px(62.))
+        .h(px(32.))
+        .flex_shrink_0()
+        .rounded_full()
+        .cursor_pointer()
+        .border_1()
+        .border_color(if dark { rgb(0x15171A) } else { rgb(0xB9BCC1) })
+        .focus(|style| style.border_color(rgb(0x8DC9A1)))
+        .with_state(move |base, on, _| {
+            let track = if on {
+                if dark { rgb(0x3F7052) } else { rgb(0x83BD94) }
+            } else if dark {
+                rgb(0x30343A)
+            } else {
+                rgb(0xD0D2D5)
+            };
+            let knob_color = if dark { rgb(0xE2E0DC) } else { rgb(0xF8F8F7) };
+            let inactive_dot = if dark { rgb(0x85817D) } else { rgb(0xB4B3B0) };
+            let active_dot = rgb(0x4F9D68);
+            let knob = div()
+                .absolute()
+                .top(px(0.))
+                .left(px(0.))
+                .w(px(60.))
+                .h(px(30.))
+                .with_animation(
+                    SharedString::from(format!("{id}-thumb-{on}")),
+                    Animation::new(StdDuration::from_millis(320)).with_easing(ease_in_out),
+                    move |element, progress| {
+                        let start = if on { 15. } else { 45. };
+                        let end = if on { 45. } else { 15. };
+                        let front = start + (end - start) * (progress * 1.45).min(1.);
+                        let back = start + (end - start) * ((progress - 0.2) / 0.8).clamp(0., 1.);
+                        let dot_color = if on {
+                            lerp_rgba(inactive_dot, active_dot, progress)
+                        } else {
+                            lerp_rgba(active_dot, inactive_dot, progress)
+                        };
+                        element.child(
+                            canvas(
+                                |_, _, _| (),
+                                move |bounds, _, window, _| {
+                                    let left = front.min(back);
+                                    let right = front.max(back);
+                                    let distance = right - left;
+                                    let pinch = 9. * (distance / 30.).min(1.);
+                                    let p = |x, y| bounds.origin + point(px(x), px(y));
+                                    let mut shape = PathBuilder::fill();
+                                    shape.move_to(p(left, 3.));
+                                    shape.cubic_bezier_to(
+                                        p(right, 3.),
+                                        p(left + distance * 0.35, 3. + pinch),
+                                        p(right - distance * 0.35, 3. + pinch),
+                                    );
+                                    shape.cubic_bezier_to(
+                                        p(right, 27.),
+                                        p(right + 16., 3.),
+                                        p(right + 16., 27.),
+                                    );
+                                    shape.cubic_bezier_to(
+                                        p(left, 27.),
+                                        p(right - distance * 0.35, 27. - pinch),
+                                        p(left + distance * 0.35, 27. - pinch),
+                                    );
+                                    shape.cubic_bezier_to(
+                                        p(left, 3.),
+                                        p(left - 16., 27.),
+                                        p(left - 16., 3.),
+                                    );
+                                    shape.close();
+                                    if let Ok(path) = shape.build() {
+                                        window.paint_path(path, knob_color);
+                                    }
+                                    window.paint_quad(
+                                        PaintQuad::new(Bounds::centered_at(
+                                            p(front, 15.),
+                                            size(px(6.), px(6.)),
+                                        ))
+                                        .background(dot_color)
+                                        .corner_radii(px(3.)),
+                                    );
+                                },
+                            )
+                            .size_full(),
+                        )
+                    },
+                );
+            base.bg(track)
+                .shadow(vec![
+                    BoxShadow::new(px(0.), px(1.), rgba(0x00000050))
+                        .blur_radius(px(3.))
+                        .inset(),
+                ])
+                .child(knob)
+        })
+}
+
 fn settings_card(
     title: &'static str,
     description: &'static str,
@@ -4535,8 +5806,12 @@ fn shift_month(date: NaiveDate, amount: i32) -> NaiveDate {
 fn widget_position_from_preference(value: &str) -> WidgetPosition {
     match value {
         "TopLeft" => WidgetPosition::TopLeft,
+        "TopCenter" => WidgetPosition::TopCenter,
         "TopRight" => WidgetPosition::TopRight,
+        "MiddleLeft" => WidgetPosition::MiddleLeft,
+        "MiddleRight" => WidgetPosition::MiddleRight,
         "BottomLeft" => WidgetPosition::BottomLeft,
+        "BottomCenter" => WidgetPosition::BottomCenter,
         "BottomRight" => WidgetPosition::BottomRight,
         _ => WidgetPosition::BottomRight,
     }
@@ -4545,8 +5820,12 @@ fn widget_position_from_preference(value: &str) -> WidgetPosition {
 fn preference_from_widget_position(position: WidgetPosition) -> &'static str {
     match position {
         WidgetPosition::TopLeft => "TopLeft",
+        WidgetPosition::TopCenter => "TopCenter",
         WidgetPosition::TopRight => "TopRight",
+        WidgetPosition::MiddleLeft => "MiddleLeft",
+        WidgetPosition::MiddleRight => "MiddleRight",
         WidgetPosition::BottomLeft => "BottomLeft",
+        WidgetPosition::BottomCenter => "BottomCenter",
         WidgetPosition::BottomRight => "BottomRight",
     }
 }
@@ -4619,6 +5898,95 @@ fn filter_section(label: &'static str, _raised: Rgba, fg: Rgba) -> Div {
             .text_size(px(11.))
             .font_weight(FontWeight::BOLD),
     )
+}
+
+fn action_menu_dots(
+    id: String,
+    active: bool,
+    closing: bool,
+    revision: u64,
+    color: Rgba,
+) -> AnyElement {
+    fn dots(progress: f32, color: Rgba) -> Div {
+        let halo = Rgba::new(
+            color.color.red,
+            color.color.green,
+            color.color.blue,
+            progress * 0.12,
+        );
+        div()
+            .relative()
+            .size(px(18.))
+            .rounded_full()
+            .bg(halo)
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let center = bounds.origin + point(px(9.), px(9.));
+                        let dot_color = Rgba::new(
+                            color.color.red,
+                            color.color.green,
+                            color.color.blue,
+                            color.alpha * (1. - progress),
+                        );
+                        for index in -1..=1 {
+                            let point =
+                                center + point(px(index as f32 * 5. * (1. - progress)), px(0.));
+                            window.paint_quad(
+                                PaintQuad::new(Bounds::centered_at(point, size(px(3.), px(3.))))
+                                    .background(dot_color)
+                                    .corner_radii(px(1.5)),
+                            );
+                        }
+                        if progress > 0. {
+                            let cross_color = Rgba::new(
+                                color.color.red,
+                                color.color.green,
+                                color.color.blue,
+                                color.alpha * progress,
+                            );
+                            let extent = px(4. * progress);
+                            for direction in [-1., 1.] {
+                                let start = center + point(-extent, extent * direction);
+                                let end = center + point(extent, -extent * direction);
+                                let mut stroke = PathBuilder::stroke(px(2.));
+                                stroke.move_to(start);
+                                stroke.line_to(end);
+                                if let Ok(path) = stroke.build() {
+                                    window.paint_path(path, cross_color);
+                                }
+                                for point in [start, end] {
+                                    window.paint_quad(
+                                        PaintQuad::new(Bounds::centered_at(
+                                            point,
+                                            size(px(2.), px(2.)),
+                                        ))
+                                        .background(cross_color)
+                                        .corner_radii(px(1.)),
+                                    );
+                                }
+                            }
+                        }
+                    },
+                )
+                .size_full(),
+            )
+    }
+    if active {
+        div()
+            .size(px(18.))
+            .with_animation(
+                SharedString::from(format!("menu-dots-{id}-{revision}")),
+                Animation::new(StdDuration::from_millis(220)).with_easing(ease_in_out),
+                move |element, progress| {
+                    element.child(dots(if closing { 1. - progress } else { progress }, color))
+                },
+            )
+            .into_any_element()
+    } else {
+        dots(0., color).into_any_element()
+    }
 }
 
 fn task_menu_option(
@@ -5041,7 +6409,7 @@ fn editor_panel(
     div()
         .id("task-editor-backdrop")
         .absolute()
-        .top(px(0.))
+        .top(titlebar::TITLEBAR_HEIGHT)
         .left(px(0.))
         .right(px(0.))
         .bottom(px(0.))
@@ -5385,7 +6753,7 @@ fn editor_panel(
                                 ),
                         )
                 ))
-                .children((routine && !editing).then(|| routine_fields(
+                .children(routine.then(|| routine_fields(
                     time, routine_end, routine_interval, routine_once, (available_width - px(48.)).min(px(300.)), active, cursor, fg, muted, border, raised, accent, error, day_controls,
                     routine_frequency_click, routine_start_click, routine_end_click, routine_interval_click,
                 )))
@@ -5410,7 +6778,7 @@ fn editor_panel(
                         .flex()
                         .justify_end()
                         .gap(px(9.))
-                        .children(if editing {
+                        .children(if editing && !routine {
                             let remove = remove_click.clone();
                             Some(
                                 div()
@@ -5467,7 +6835,7 @@ fn editor_panel(
                                 .text_size(px(12.))
                                 .font_weight(FontWeight::BOLD)
                                 .on_click(save_click)
-                                .child("Salvar tarefa"),
+                                .child(if routine { "Salvar rotina" } else { "Salvar tarefa" }),
                         ),
                 )
                 .child(date_picker),

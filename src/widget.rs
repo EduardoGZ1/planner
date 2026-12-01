@@ -6,13 +6,18 @@ use std::time::Duration;
 use gpui::prelude::*;
 use gpui::*;
 
+use crate::themes::{rgb, rgba};
 use crate::{icons, text};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WidgetPosition {
     TopLeft,
+    TopCenter,
     TopRight,
+    MiddleLeft,
+    MiddleRight,
     BottomLeft,
+    BottomCenter,
     #[default]
     BottomRight,
 }
@@ -314,10 +319,16 @@ pub fn widget_bounds(screen: Size<Pixels>, position: WidgetPosition) -> Bounds<P
     let margin = px(24.);
     let right = (screen.width - size.width - margin).max(px(0.));
     let bottom = (screen.height - size.height - margin).max(px(0.));
+    let center_x = ((screen.width - size.width) / 2.).max(px(0.));
+    let center_y = ((screen.height - size.height) / 2.).max(px(0.));
     let origin = match position {
         WidgetPosition::TopLeft => point(margin, margin),
+        WidgetPosition::TopCenter => point(center_x, margin),
         WidgetPosition::TopRight => point(right, margin),
+        WidgetPosition::MiddleLeft => point(margin, center_y),
+        WidgetPosition::MiddleRight => point(right, center_y),
         WidgetPosition::BottomLeft => point(margin, bottom),
+        WidgetPosition::BottomCenter => point(center_x, bottom),
         WidgetPosition::BottomRight => point(right, bottom),
     };
     Bounds::new(origin, size)
@@ -330,6 +341,7 @@ pub fn widget_bounds(screen: Size<Pixels>, position: WidgetPosition) -> Bounds<P
 pub fn compact_widget(
     tasks: Vec<WidgetTask>,
     dark: bool,
+    purple: bool,
     hovered_control: Option<WidgetHoverId>,
     on_drag_start: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     on_hover: impl Fn(Option<WidgetHoverId>) + 'static,
@@ -347,7 +359,21 @@ pub fn compact_widget(
         cta,
         cta_text,
         cta_hover,
-    ) = if dark {
+    ) = if purple {
+        (
+            rgb(0xF0EBFA),
+            rgb(0xB5AAC8),
+            rgb(0x100D1A),
+            rgb(0x1C172B),
+            rgb(0x29213D),
+            rgb(0x382D51),
+            rgb(0x473A60),
+            rgb(0x786298),
+            rgb(0xD5C3F4),
+            rgb(0x171325),
+            rgb(0xE6D8FF),
+        )
+    } else if dark {
         (
             rgb(0xECEEF1),
             rgb(0xA5ABB4),
@@ -494,7 +520,7 @@ pub fn compact_widget(
 
         let row = div()
             .id(SharedString::from(format!("widget-upcoming-task-{index}")))
-            .h(px(30.))
+            .h(px(34.))
             .cursor_pointer()
             .rounded(px(6.))
             .border_1()
@@ -534,7 +560,7 @@ pub fn compact_widget(
             format!("upcoming-task-{index}"),
             hovered,
             exiting,
-            30.,
+            34.,
             if alert { alert_bg } else { canvas },
             if alert { alert_hover } else { hover },
             if alert { alert_border } else { canvas },
