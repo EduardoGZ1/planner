@@ -35,14 +35,12 @@ pub struct WidgetTask {
 pub enum WidgetAction {
     ToggleDone(usize),
     AddTask,
-    RestoreMain,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WidgetHoverId {
     Task(usize),
     AddTask,
-    RestoreMain,
 }
 
 /// Render the same completion checkbox in the task list and compact widget.
@@ -333,6 +331,7 @@ pub fn compact_widget(
     tasks: Vec<WidgetTask>,
     dark: bool,
     hovered_control: Option<WidgetHoverId>,
+    on_drag_start: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     on_hover: impl Fn(Option<WidgetHoverId>) + 'static,
     on_action: impl Fn(&WidgetAction, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement + 'static {
@@ -380,42 +379,6 @@ pub fn compact_widget(
     let focus_border = if dark { fg } else { strong_border };
     let on_hover: Rc<dyn Fn(Option<WidgetHoverId>)> = Rc::new(on_hover);
     let on_action: Rc<dyn Fn(&WidgetAction, &mut Window, &mut App)> = Rc::new(on_action);
-
-    let restore_action = WidgetAction::RestoreMain;
-    let restore = on_action.clone();
-    let restore_hover_id = WidgetHoverId::RestoreMain;
-    let restore_hovered = hovered_control == Some(restore_hover_id);
-    let restore_on_hover = on_hover.clone();
-    let restore_control = animate_hover(
-        div()
-            .id("widget-restore-main")
-            .tab_index(0)
-            .cursor_pointer()
-            .size(px(24.))
-            .rounded(px(6.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_color(muted)
-            .on_hover(move |hovered, _, _| {
-                restore_on_hover(if *hovered {
-                    Some(restore_hover_id)
-                } else {
-                    None
-                });
-            })
-            .active(move |style| style.bg(hover))
-            .on_click(move |_, window, cx| restore(&restore_action, window, cx))
-            .child(icons::icon(icons::Icon::X, px(13.))),
-        format!("{restore_hover_id:?}"),
-        restore_hovered,
-        canvas,
-        hover,
-        canvas,
-        strong_border,
-        muted,
-        fg,
-    );
 
     let mut tasks = tasks.into_iter();
     let nearest = tasks.next().map(|task| {
@@ -642,24 +605,37 @@ pub fn compact_widget(
         .border_1()
         .border_color(border)
         .bg(canvas)
-        .p(px(12.))
+        .pb(px(12.))
         .flex()
         .flex_col()
         .gap(px(8.))
         .child(
             div()
+                .id("widget-drag-handle")
+                .w_full()
+                .h(px(36.))
+                .px(px(12.))
+                .pt(px(12.))
                 .flex()
                 .items_center()
-                .justify_between()
+                .cursor_pointer()
+                .capture_any_mouse_down(on_drag_start)
                 .child(
                     text("A SEGUIR")
                         .text_color(muted)
                         .text_size(px(10.))
                         .font_weight(FontWeight::BOLD),
-                )
-                .child(restore_control),
+                ),
         )
-        .child(body)
+        .child(
+            div()
+                .mx(px(12.))
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .child(body),
+        )
 }
 
 fn shake_task(element: impl IntoElement + 'static, index: usize, imminent: bool) -> AnyElement {

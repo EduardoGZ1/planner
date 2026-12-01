@@ -126,7 +126,7 @@ fn main() {
                     titlebar: None,
                     is_resizable: false,
                     windows_window_background: WindowsWindowBackground::Transparent,
-                    kind: WindowKind::Normal,
+                    kind: WindowKind::PopUp,
                     show: false,
                     ..Default::default()
                 };
@@ -3806,7 +3806,19 @@ struct WidgetWindow {
     planner: Entity<Planner>,
     display_bounds: Bounds<Pixels>,
     last_position: Option<WidgetPosition>,
+    #[cfg(windows)]
+    drag_origin: Option<(usize, f32, i32, i32, i32, i32)>,
+    #[cfg(windows)]
+    snap_animation: Option<WidgetSnap>,
     _subscription: Subscription,
+}
+
+#[cfg(windows)]
+struct WidgetSnap {
+    hwnd: usize,
+    start: (i32, i32),
+    target: (i32, i32),
+    started: std::time::Instant,
 }
 
 impl WidgetWindow {
@@ -3817,11 +3829,24 @@ impl WidgetWindow {
     ) -> Self {
         let subscription = cx.observe(&planner, |_, _, cx| cx.notify());
         cx.spawn(async move |this, cx| {
+            let mut tick = 0u8;
             loop {
                 cx.background_executor()
-                    .timer(StdDuration::from_secs(1))
+                    .timer(StdDuration::from_millis(25))
                     .await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                if this
+                    .update(cx, |this, cx| {
+                        #[cfg(windows)]
+                        this.update_drag(cx);
+                        #[cfg(windows)]
+                        this.update_snap();
+                        tick = (tick + 1) % 40;
+                        if tick == 0 {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -3831,7 +3856,150 @@ impl WidgetWindow {
             planner,
             display_bounds,
             last_position: None,
+            #[cfg(windows)]
+            drag_origin: None,
+            #[cfg(windows)]
+            snap_animation: None,
             _subscription: subscription,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl WidgetWindow {
+    fn start_drag(&mut self, window: &mut Window) {
+        use windows_sys::Win32::{
+            Foundation::{POINT, RECT},
+            UI::{
+                Input::KeyboardAndMouse::SetCapture,
+                WindowsAndMessaging::{GetCursorPos, GetWindowRect},
+            },
+        };
+        let Some(hwnd) = native_window_handle(window) else {
+            return;
+        };
+        let mut cursor = POINT { x: 0, y: 0 };
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if unsafe { GetCursorPos(&mut cursor) } == 0
+            || unsafe { GetWindowRect(hwnd, &mut rect) } == 0
+        {
+            return;
+        }
+        self.snap_animation = None;
+        self.drag_origin = Some((
+            hwnd as usize,
+            window.scale_factor(),
+            cursor.x,
+            cursor.y,
+            rect.left,
+            rect.top,
+        ));
+        unsafe {
+            SetCapture(hwnd);
+        }
+    }
+
+    fn update_drag(&mut self, cx: &mut Context<Self>) {
+        use windows_sys::Win32::{
+            Foundation::{POINT, RECT},
+            UI::{
+                Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, VK_LBUTTON},
+                WindowsAndMessaging::{GetCursorPos, GetWindowRect},
+            },
+        };
+        let Some((hwnd, scale_factor, cursor_x, cursor_y, left, top)) = self.drag_origin else {
+            return;
+        };
+        let hwnd = hwnd as *mut std::ffi::c_void;
+        let mut cursor = POINT { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut cursor) } != 0 {
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    left + cursor.x - cursor_x,
+                    top + cursor.y - cursor_y,
+                    0,
+                    0,
+                    0x0001 | 0x0004 | 0x0010,
+                );
+            }
+        }
+        if unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } < 0 {
+            return;
+        }
+        self.drag_origin = None;
+        unsafe {
+            ReleaseCapture();
+        }
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+            return;
+        }
+        let scale = f64::from(scale_factor);
+        let center_x = (f64::from(rect.left) + f64::from(rect.right)) / (2. * scale);
+        let center_y = (f64::from(rect.top) + f64::from(rect.bottom)) / (2. * scale);
+        let display_center = self.display_bounds.center();
+        let right = center_x >= display_center.x.to_f64();
+        let bottom = center_y >= display_center.y.to_f64();
+        let position = match (right, bottom) {
+            (false, false) => WidgetPosition::TopLeft,
+            (true, false) => WidgetPosition::TopRight,
+            (false, true) => WidgetPosition::BottomLeft,
+            (true, true) => WidgetPosition::BottomRight,
+        };
+        let local = widget_bounds(self.display_bounds.size, position);
+        let target = self.display_bounds.origin + local.origin;
+        self.snap_animation = Some(WidgetSnap {
+            hwnd: hwnd as usize,
+            start: (rect.left, rect.top),
+            target: (
+                (target.x.to_f64() * scale).round() as i32,
+                (target.y.to_f64() * scale).round() as i32,
+            ),
+            started: std::time::Instant::now(),
+        });
+        self.last_position = Some(position);
+        let _ = self.planner.update(cx, |planner, cx| {
+            if planner.widget_position != position {
+                planner.widget_position = position;
+                planner.persist_preferences();
+                cx.notify();
+            }
+        });
+    }
+
+    fn update_snap(&mut self) {
+        let Some(snap) = &self.snap_animation else {
+            return;
+        };
+        let progress = (snap.started.elapsed().as_secs_f32() / 0.28).clamp(0., 1.);
+        let eased = 1. - (1. - progress).powi(3);
+        let x = snap.start.0 as f32 + (snap.target.0 - snap.start.0) as f32 * eased;
+        let y = snap.start.1 as f32 + (snap.target.1 - snap.start.1) as f32 * eased;
+        unsafe {
+            SetWindowPos(
+                snap.hwnd as *mut std::ffi::c_void,
+                std::ptr::null_mut(),
+                x.round() as i32,
+                y.round() as i32,
+                0,
+                0,
+                0x0001 | 0x0004 | 0x0010,
+            );
+        }
+        if progress >= 1. {
+            self.snap_animation = None;
         }
     }
 }
@@ -3896,10 +4064,18 @@ impl Render for WidgetWindow {
         let hover_planner = self.planner.clone();
         let async_app = cx.to_async();
         let action_planner = self.planner.clone();
-        compact_widget(
+        let widget = compact_widget(
             tasks,
             dark,
             hovered_control,
+            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                if event.button != MouseButton::Left {
+                    return;
+                }
+                #[cfg(windows)]
+                this.start_drag(window);
+                cx.stop_propagation();
+            }),
             move |hovered| {
                 let planner = hover_planner.clone();
                 async_app
@@ -3923,18 +4099,12 @@ impl Render for WidgetWindow {
                             }
                             this.open_editor(None, window, cx);
                         }
-                        WidgetAction::RestoreMain =>
-                        {
-                            #[cfg(windows)]
-                            if let Some(tray) = &this._tray {
-                                tray.show_main();
-                            }
-                        }
                     }
                     cx.notify();
                 });
             },
-        )
+        );
+        widget
     }
 }
 
