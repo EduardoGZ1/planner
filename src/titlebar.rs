@@ -13,7 +13,6 @@ pub const TITLEBAR_HEIGHT: Pixels = px(48.);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TitlebarKeyboardAction {
-    ToggleMenu,
     Settings,
     Minimize,
     ToggleMaximize,
@@ -71,13 +70,11 @@ pub fn titlebar(
     dark: bool,
     purple: bool,
     window_width: Pixels,
-    menu_open: bool,
     current_page: NavigationPage,
     indicator_from: f32,
     indicator_position: Rc<Cell<f32>>,
     animation_version: u64,
     hovered_page: Option<NavigationPage>,
-    on_menu_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_navigate: impl Fn(&NavigationPage, &mut Window, &mut App) + 'static,
     on_navigation_hover: impl Fn(&(NavigationPage, bool), &mut Window, &mut App) + 'static,
     on_settings: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -116,7 +113,7 @@ pub fn titlebar(
     let on_navigate: Rc<dyn Fn(&NavigationPage, &mut Window, &mut App)> = Rc::new(on_navigate);
     let on_navigation_hover: Rc<dyn Fn(&(NavigationPage, bool), &mut Window, &mut App)> =
         Rc::new(on_navigation_hover);
-    let menu_width = (window_width - px(330.)).max(px(150.));
+    let menu_width = (window_width - px(290.)).max(px(150.));
     let tab_width = menu_width / 4.;
     let from = indicator_from;
     let to = current_page.index() as f32;
@@ -136,23 +133,23 @@ pub fn titlebar(
     };
     let selection = div()
         .absolute()
-        .top(px(0.))
+        .top(px(5.))
         .left(px(0.))
         .w(menu_width)
-        .h(px(40.))
+        .h(px(50.))
         .with_animation(
             SharedString::from(format!("titlebar-selection-{animation_version}")),
             Animation::new(Duration::from_millis(1300)).with_easing(ease_in_out),
             move |element, progress| {
                 let motion = (progress / 0.62).min(1.);
-                let leading = (motion * 1.4).min(1.);
-                let trailing = ((motion - 0.22) / 0.78).clamp(0., 1.);
+                let leading = 1. - (1. - motion).powf(1.65);
+                let trailing = motion.powf(1.55);
                 let front = from + (to - from) * leading;
                 let back = from + (to - from) * trailing;
                 let stretch = (front - back).abs();
                 let center = (front + back) / 2.;
                 let deformation =
-                    (std::f32::consts::PI * motion).sin().max(0.) * (stretch * 3.).min(1.);
+                    (std::f32::consts::PI * motion).sin().max(0.) * (stretch * 1.8).min(1.);
                 let direction = (to - from).signum();
                 indicator_position.set(center);
                 element.child(
@@ -165,13 +162,22 @@ pub fn titlebar(
                             let left_center = left + tab_width * 0.5;
                             let right_center = right - tab_width * 0.5;
                             let distance = right_center - left_center;
-                            let pinch = px(8. * deformation);
+                            let pinch = px(4. * deformation);
                             let radius = px(7.);
                             // Pull the upper and lower corners inward while each
                             // side's middle stays out, forming opposing liquid tips.
-                            let tip = tab_width * (0.18 * deformation);
+                            let tip = tab_width * (0.10 * deformation);
                             let left_tip = tip * if direction < 0. { 1. } else { 0.7 };
                             let right_tip = tip * if direction > 0. { 1. } else { 0.7 };
+                            let bulge_left = left + radius + left_tip;
+                            let bulge_right = right - radius - right_tip;
+                            let bulge_width = bulge_right - bulge_left;
+                            let bulge_center = (bulge_left + bulge_right) / 2.
+                                + bulge_width * (direction * deformation * 0.12);
+                            let left_depth =
+                                px(45. - if direction > 0. { 7. * deformation } else { 0. });
+                            let right_depth =
+                                px(45. - if direction < 0. { 7. * deformation } else { 0. });
                             let p = |x, y| origin + point(x, y);
                             let mut shape = PathBuilder::fill();
                             shape.move_to(p(left + radius + left_tip, px(0.)));
@@ -187,13 +193,16 @@ pub fn titlebar(
                                 p(right + right_tip, px(0.)),
                                 p(right + right_tip, px(40.)),
                             );
-                            shape.line_to(p(right_center, px(40.)));
                             shape.cubic_bezier_to(
-                                p(left_center, px(40.)),
-                                p(right_center - distance * 0.35, px(40.) - pinch),
-                                p(left_center + distance * 0.35, px(40.) - pinch),
+                                p(bulge_center, px(45.)),
+                                p(bulge_right - bulge_width * 0.12, px(40.)),
+                                p(bulge_center + bulge_width * 0.28, right_depth),
                             );
-                            shape.line_to(p(left + radius + left_tip, px(40.)));
+                            shape.cubic_bezier_to(
+                                p(bulge_left, px(40.)),
+                                p(bulge_center - bulge_width * 0.28, left_depth),
+                                p(bulge_left + bulge_width * 0.12, px(40.)),
+                            );
                             shape.cubic_bezier_to(
                                 p(left + radius + left_tip, px(0.)),
                                 p(left - left_tip, px(40.)),
@@ -210,15 +219,15 @@ pub fn titlebar(
                                     tab_width * (from + if direction < 0. { 1. } else { 0. });
                                 let arrival_edge =
                                     tab_width * (to + if direction > 0. { 1. } else { 0. });
+                                let drop_tint = crate::lerp_rgba(selection_color, accent, 0.35);
                                 for (start, edge, movement) in [
                                     (0.04, departure_edge, -direction),
                                     (0.43, arrival_edge, direction),
                                 ] {
                                     for (delay, speed, vertical, diameter) in [
-                                        (0., 48., -16., 6.),
-                                        (0.04, 70., -8., 5.),
-                                        (0.02, 55., 5., 7.),
-                                        (0.08, 38., 15., 5.),
+                                        (0., 45., -13., 5.),
+                                        (0.04, 62., 2., 4.),
+                                        (0.08, 38., 13., 5.),
                                     ] {
                                         let phase = ((progress - start - delay)
                                             / (1. - start - delay))
@@ -232,10 +241,10 @@ pub fn titlebar(
                                         let y = px(20. + vertical * travel);
                                         let diameter = px(diameter * (0.65 + 0.35 * fade));
                                         let color = Rgba::new(
-                                            accent.color.red,
-                                            accent.color.green,
-                                            accent.color.blue,
-                                            fade * 0.8,
+                                            drop_tint.color.red,
+                                            drop_tint.color.green,
+                                            drop_tint.color.blue,
+                                            fade * 0.75,
                                         );
                                         window.paint_quad(
                                             PaintQuad::new(Bounds::centered_at(
@@ -250,10 +259,15 @@ pub fn titlebar(
                             }
                             window.paint_quad(
                                 PaintQuad::new(Bounds::new(
-                                    p(tab_width * front + tab_width * 0.2, px(36.)),
-                                    size(tab_width * 0.6, px(3.)),
+                                    p(bulge_center - px(12.), px(42.)),
+                                    size(px(24.), px(2.)),
                                 ))
-                                .background(accent)
+                                .background(Rgba::new(
+                                    accent.color.red,
+                                    accent.color.green,
+                                    accent.color.blue,
+                                    0.55,
+                                ))
                                 .corner_radii(px(1.5)),
                             );
                         },
@@ -277,8 +291,7 @@ pub fn titlebar(
                 ("Conta", NavigationPage::Account),
             ]
             .into_iter()
-            .enumerate()
-            .map(|(index, (label, page))| {
+            .map(|(label, page)| {
                 let click = on_navigate.clone();
                 let keyboard = on_navigate.clone();
                 let on_hover = on_navigation_hover.clone();
@@ -288,7 +301,7 @@ pub fn titlebar(
                     Rgba::new(hover.color.red, hover.color.green, hover.color.blue, 0.55);
                 let button = div()
                     .id(SharedString::from(format!("titlebar-page-{page:?}")))
-                    .when(menu_open, |element| element.tab_index(0))
+                    .tab_index(0)
                     .cursor_pointer()
                     .relative()
                     .w(menu_width / 4.)
@@ -348,35 +361,29 @@ pub fn titlebar(
                     .flex_shrink_0()
                     .child(button)
                     .with_animation(
-                        SharedString::from(format!("titlebar-page-motion-{page:?}-{menu_open}")),
-                        Animation::new(Duration::from_millis(320)).with_easing(ease_in_out),
+                        SharedString::from(format!(
+                            "titlebar-tab-offset-{page:?}-{animation_version}"
+                        )),
+                        Animation::new(Duration::from_millis(1300)).with_easing(ease_in_out),
                         move |element, progress| {
-                            let amount = if menu_open { progress } else { 1. - progress };
-                            let delay = (3 - index) as f32 * 0.07;
-                            let visible = ((amount - delay) / (1. - delay)).clamp(0., 1.);
+                            let index = page.index() as f32;
+                            let start = (1. - (from - index).abs()).clamp(0., 1.);
+                            let end = if page == current_page { 1. } else { 0. };
+                            let motion = (progress / 0.62).min(1.);
                             element
                                 .relative()
-                                .left(px(12. * (1. - visible)))
-                                .opacity(visible)
+                                .top(px(5. * (start + (end - start) * motion)))
                         },
                     )
             }),
         );
     let menu_items = div()
         .h(px(42.))
-        .when(!menu_open, |element| element.overflow_hidden())
+        .w(menu_width)
         .flex()
         .items_center()
         .justify_end()
-        .child(navigation)
-        .with_animation(
-            SharedString::from(format!("titlebar-menu-{menu_open}")),
-            Animation::new(Duration::from_millis(320)).with_easing(ease_in_out),
-            move |element, progress| {
-                let amount = if menu_open { progress } else { 1. - progress };
-                element.w(menu_width * amount)
-            },
-        );
+        .child(navigation);
 
     div()
         .h(TITLEBAR_HEIGHT)
@@ -405,45 +412,7 @@ pub fn titlebar(
                         .child("Daymark"),
                 ),
         )
-        .child(
-            div()
-                .relative()
-                .flex()
-                .items_center()
-                .child(menu_items)
-                .child(
-                    div()
-                        .id("titlebar-navigation-toggle")
-                        .tab_index(0)
-                        .cursor_pointer()
-                        .size(px(36.))
-                        .mx(px(2.))
-                        .rounded(px(6.))
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .text_color(fg)
-                        .hover(move |style| style.bg(hover))
-                        .focus(move |style| style.border_1().border_color(fg))
-                        .on_click(on_menu_toggle)
-                        .on_key_down({
-                            let keyboard = on_keyboard_action.clone();
-                            move |event, window, cx| {
-                                if !event.is_held
-                                    && matches!(
-                                        event.keystroke.key.as_str(),
-                                        "enter" | "space" | " "
-                                    )
-                                {
-                                    keyboard(TitlebarKeyboardAction::ToggleMenu, window, cx);
-                                    cx.stop_propagation();
-                                }
-                            }
-                        })
-                        .child(animated_hamburger(menu_open, fg)),
-                ),
-        )
+        .child(menu_items)
         .child(icon_button(
             "titlebar-settings",
             icons::Icon::Settings,
@@ -496,36 +465,6 @@ pub fn titlebar(
             on_keyboard_action,
             on_close,
         ))
-}
-
-fn animated_hamburger(open: bool, color: Rgba) -> impl IntoElement {
-    div()
-        .relative()
-        .size(px(32.))
-        .children((0..3).map(move |index| {
-            icons::icon(icons::Icon::Minus, px(20.))
-                .absolute()
-                .left(px(6.))
-                .top(px(index as f32 * 6.))
-                .text_color(color)
-                .with_animation(
-                    SharedString::from(format!("titlebar-hamburger-{index}-{open}")),
-                    Animation::new(Duration::from_millis(260)).with_easing(ease_in_out),
-                    move |icon, progress| {
-                        let amount = if open { progress } else { 1. - progress };
-                        let (offset, angle) = match index {
-                            0 => (6. * amount, std::f32::consts::FRAC_PI_4 * amount),
-                            2 => (-6. * amount, -std::f32::consts::FRAC_PI_4 * amount),
-                            _ => (0., 0.),
-                        };
-                        icon.opacity(if index == 1 { 1. - amount } else { 1. })
-                            .with_transformation(
-                                Transformation::translate(point(px(0.), px(offset)))
-                                    .with_rotation(radians(angle)),
-                            )
-                    },
-                )
-        }))
 }
 
 fn icon_button(

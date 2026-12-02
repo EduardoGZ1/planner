@@ -6,6 +6,7 @@ use gpui::{InteractiveElement, IntoElement, ParentElement, Styled, div, px};
 pub fn settings_popup(
     content: impl IntoElement + 'static,
     dark: bool,
+    compact: bool,
 ) -> impl IntoElement + 'static {
     let surface = if dark { rgb(0x1B1E22) } else { rgb(0xFFFFFF) };
     let border = if dark { rgb(0x383D44) } else { rgb(0xD9DDE2) };
@@ -16,7 +17,7 @@ pub fn settings_popup(
         .w_full()
         .max_w(px(780.))
         .h_full()
-        .max_h(px(640.))
+        .max_h(px(if compact { 500. } else { 640. }))
         .flex()
         .overflow_hidden()
         .rounded(px(16.))

@@ -312,10 +312,14 @@ where
     )
 }
 
-/// Calculate widget bounds for a 320×228 logical-pixel widget.
+/// Calculate widget bounds for the current density.
 /// `screen` is the available display size in GPUI logical pixels.
-pub fn widget_bounds(screen: Size<Pixels>, position: WidgetPosition) -> Bounds<Pixels> {
-    let size = size(px(320.), px(228.));
+pub fn widget_bounds(
+    screen: Size<Pixels>,
+    position: WidgetPosition,
+    compact: bool,
+) -> Bounds<Pixels> {
+    let size = size(px(320.), px(if compact { 190. } else { 228. }));
     let margin = px(24.);
     let right = (screen.width - size.width - margin).max(px(0.));
     let bottom = (screen.height - size.height - margin).max(px(0.));
@@ -342,6 +346,7 @@ pub fn compact_widget(
     tasks: Vec<WidgetTask>,
     dark: bool,
     purple: bool,
+    compact: bool,
     hovered_control: Option<WidgetHoverId>,
     on_drag_start: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     on_hover: impl Fn(Option<WidgetHoverId>) + 'static,
@@ -447,14 +452,14 @@ pub fn compact_widget(
                 cx.stop_propagation();
             })
             .rounded(px(11.))
-            .h(px(80.))
+            .h(px(if compact { 68. } else { 80. }))
             .border_1()
             .border_color(border)
             .bg(surface)
-            .p(px(12.))
+            .p(px(if compact { 8. } else { 12. }))
             .flex()
             .flex_col()
-            .gap(px(6.))
+            .gap(px(if compact { 3. } else { 6. }))
             .child(
                 div()
                     .flex()
@@ -480,7 +485,7 @@ pub fn compact_widget(
             format!("nearest-card-{index}"),
             hovered,
             exiting,
-            80.,
+            if compact { 68. } else { 80. },
             if alert { alert_bg } else { surface },
             if alert { alert_hover } else { hover },
             if alert { alert_border } else { border },
@@ -520,7 +525,7 @@ pub fn compact_widget(
 
         let row = div()
             .id(SharedString::from(format!("widget-upcoming-task-{index}")))
-            .h(px(34.))
+            .h(px(if compact { 28. } else { 34. }))
             .cursor_pointer()
             .rounded(px(6.))
             .border_1()
@@ -560,7 +565,7 @@ pub fn compact_widget(
             format!("upcoming-task-{index}"),
             hovered,
             exiting,
-            34.,
+            if compact { 28. } else { 34. },
             if alert { alert_bg } else { canvas },
             if alert { alert_hover } else { hover },
             if alert { alert_border } else { canvas },
@@ -576,7 +581,7 @@ pub fn compact_widget(
             .flex_1()
             .flex()
             .flex_col()
-            .gap(px(9.))
+            .gap(px(if compact { 4. } else { 9. }))
             .child(nearest)
             .children(upcoming)
     } else {
@@ -626,22 +631,22 @@ pub fn compact_widget(
 
     div()
         .w(px(320.))
-        .h(px(228.))
+        .h(px(if compact { 190. } else { 228. }))
         .rounded(px(14.))
         .border_1()
         .border_color(border)
         .bg(canvas)
-        .pb(px(12.))
+        .pb(px(if compact { 6. } else { 12. }))
         .flex()
         .flex_col()
-        .gap(px(8.))
+        .gap(px(if compact { 4. } else { 8. }))
         .child(
             div()
                 .id("widget-drag-handle")
                 .w_full()
-                .h(px(36.))
+                .h(px(if compact { 30. } else { 36. }))
                 .px(px(12.))
-                .pt(px(12.))
+                .pt(px(if compact { 6. } else { 12. }))
                 .flex()
                 .items_center()
                 .cursor_pointer()

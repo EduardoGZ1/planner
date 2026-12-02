@@ -1211,6 +1211,7 @@ dependencies = [
  "gpui-ce",
  "gpui_ce_elements",
  "gpui_ce_platform",
+ "image",
  "raw-window-handle",
  "serde",
  "serde_json",
