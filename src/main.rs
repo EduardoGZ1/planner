@@ -3977,7 +3977,7 @@ impl Render for Planner {
                 div()
                     .id("task-filter-popover")
                     .absolute()
-                    .top(titlebar::TITLEBAR_HEIGHT + px(68.))
+                    .top(titlebar::TITLEBAR_HEIGHT + titlebar::NAVIGATION_HEIGHT + px(68.))
                     .right(px(if drawer { 67. } else { 81. }))
                     .w(px(256.))
                     .rounded(px(12.))
@@ -4166,8 +4166,7 @@ impl Render for Planner {
                 }
             });
         };
-        let titlebar = titlebar::titlebar(
-            maximized,
+        let navigation = titlebar::navigation_bar(
             dark,
             purple,
             window.bounds().size.width,
@@ -4212,6 +4211,11 @@ impl Render for Planner {
                     cx.notify();
                 }
             }),
+        );
+        let titlebar = titlebar::titlebar(
+            maximized,
+            dark,
+            purple,
             settings_click,
             minimize_click,
             maximize_click,
@@ -4241,10 +4245,11 @@ impl Render for Planner {
                 }
             }));
         root = root.child(titlebar);
+        root = root.child(navigation);
         root = root.child(match self.current_page {
             titlebar::NavigationPage::Tasks => {
                 if self.agenda_calendar_open {
-                    self.agenda_calendar_page(today, compact, window.bounds().size.height, panel, raised, hover, border, strong, fg, muted, cta, cta_text, cx).into_any_element()
+                    self.agenda_calendar_page(today, compact, window.bounds().size.height - titlebar::NAVIGATION_HEIGHT, panel, raised, hover, border, strong, fg, muted, cta, cta_text, cx).into_any_element()
                 } else {
                     content.into_any_element()
                 }

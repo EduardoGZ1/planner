@@ -10,6 +10,7 @@ use crate::icons;
 use crate::themes::{rgb, rgba};
 
 pub const TITLEBAR_HEIGHT: Pixels = px(48.);
+pub const NAVIGATION_HEIGHT: Pixels = px(60.);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TitlebarKeyboardAction {
@@ -69,14 +70,6 @@ pub fn titlebar(
     maximized: bool,
     dark: bool,
     purple: bool,
-    window_width: Pixels,
-    current_page: NavigationPage,
-    indicator_from: f32,
-    indicator_position: Rc<Cell<f32>>,
-    animation_version: u64,
-    hovered_page: Option<NavigationPage>,
-    on_navigate: impl Fn(&NavigationPage, &mut Window, &mut App) + 'static,
-    on_navigation_hover: impl Fn(&(NavigationPage, bool), &mut Window, &mut App) + 'static,
     on_settings: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_minimize: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_toggle_maximize: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -110,10 +103,111 @@ pub fn titlebar(
     };
     let on_keyboard_action: Rc<dyn Fn(TitlebarKeyboardAction, &mut Window, &mut App)> =
         Rc::new(on_keyboard_action);
+    div()
+        .h(TITLEBAR_HEIGHT)
+        .w_full()
+        .bg(surface)
+        .border_b_1()
+        .border_color(border)
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .id("titlebar-drag-region")
+                .window_control_area(WindowControlArea::Drag)
+                .flex_1()
+                .h_full()
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_color(fg)
+                .child(icons::icon(icons::Icon::Logo, px(20.)).text_color(fg))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Daymark"),
+                ),
+        )
+        .child(icon_button(
+            "titlebar-settings",
+            icons::Icon::Settings,
+            hover,
+            active,
+            fg,
+            dark,
+            "Configurações",
+            TitlebarKeyboardAction::Settings,
+            on_keyboard_action.clone(),
+            on_settings,
+        ))
+        .child(icon_button(
+            "titlebar-minimize",
+            icons::Icon::Minus,
+            hover,
+            active,
+            fg,
+            dark,
+            "Minimizar",
+            TitlebarKeyboardAction::Minimize,
+            on_keyboard_action.clone(),
+            on_minimize,
+        ))
+        .child(icon_button(
+            "titlebar-maximize",
+            if maximized {
+                icons::Icon::Copy
+            } else {
+                icons::Icon::Square
+            },
+            hover,
+            active,
+            fg,
+            dark,
+            if maximized { "Restaurar" } else { "Maximizar" },
+            TitlebarKeyboardAction::ToggleMaximize,
+            on_keyboard_action.clone(),
+            on_toggle_maximize,
+        ))
+        .child(icon_button(
+            "titlebar-close",
+            icons::Icon::X,
+            hover,
+            active,
+            fg,
+            dark,
+            "Fechar",
+            TitlebarKeyboardAction::Close,
+            on_keyboard_action,
+            on_close,
+        ))
+}
+
+/// Floating navigation below the window titlebar.
+pub fn navigation_bar(
+    dark: bool,
+    purple: bool,
+    window_width: Pixels,
+    current_page: NavigationPage,
+    indicator_from: f32,
+    indicator_position: Rc<Cell<f32>>,
+    animation_version: u64,
+    hovered_page: Option<NavigationPage>,
+    on_navigate: impl Fn(&NavigationPage, &mut Window, &mut App) + 'static,
+    on_navigation_hover: impl Fn(&(NavigationPage, bool), &mut Window, &mut App) + 'static,
+) -> impl IntoElement + 'static {
+    let (surface, hover, border, fg) = if purple {
+        (rgb(0x1C172B), rgb(0x382D51), rgb(0x473A60), rgb(0xF0EBFA))
+    } else if dark {
+        (rgb(0x1B1E22), rgb(0x2E3339), rgb(0x383D44), rgb(0xECEEF1))
+    } else {
+        (rgb(0xFFFFFF), rgb(0xE7E9EC), rgb(0xD9DDE2), rgb(0x22252A))
+    };
     let on_navigate: Rc<dyn Fn(&NavigationPage, &mut Window, &mut App)> = Rc::new(on_navigate);
     let on_navigation_hover: Rc<dyn Fn(&(NavigationPage, bool), &mut Window, &mut App)> =
         Rc::new(on_navigation_hover);
-    let menu_width = (window_width - px(290.)).max(px(150.));
+    let menu_width = (window_width - px(64.)).min(px(560.)).max(px(150.));
     let tab_width = menu_width / 4.;
     let from = indicator_from;
     let to = current_page.index() as f32;
@@ -133,10 +227,10 @@ pub fn titlebar(
     };
     let selection = div()
         .absolute()
-        .top(px(5.))
+        .top(px(0.))
         .left(px(0.))
         .w(menu_width)
-        .h(px(50.))
+        .h(px(43.))
         .with_animation(
             SharedString::from(format!("titlebar-selection-{animation_version}")),
             Animation::new(Duration::from_millis(1300)).with_easing(ease_in_out),
@@ -163,7 +257,7 @@ pub fn titlebar(
                             let right_center = right - tab_width * 0.5;
                             let distance = right_center - left_center;
                             let pinch = px(4. * deformation);
-                            let radius = px(7.);
+                            let radius = px(13.);
                             // Pull the upper and lower corners inward while each
                             // side's middle stays out, forming opposing liquid tips.
                             let tip = tab_width * (0.10 * deformation);
@@ -178,7 +272,7 @@ pub fn titlebar(
                                 px(45. - if direction > 0. { 7. * deformation } else { 0. });
                             let right_depth =
                                 px(45. - if direction < 0. { 7. * deformation } else { 0. });
-                            let p = |x, y| origin + point(x, y);
+                            let p = |x, y: Pixels| origin + point(x, y * 0.85);
                             let mut shape = PathBuilder::fill();
                             shape.move_to(p(left + radius + left_tip, px(0.)));
                             shape.line_to(p(left_center, px(0.)));
@@ -190,8 +284,8 @@ pub fn titlebar(
                             shape.line_to(p(right - radius - right_tip, px(0.)));
                             shape.cubic_bezier_to(
                                 p(right - radius - right_tip, px(40.)),
-                                p(right + right_tip, px(0.)),
-                                p(right + right_tip, px(40.)),
+                                p(right + radius / 3. + right_tip, px(0.)),
+                                p(right + radius / 3. + right_tip, px(40.)),
                             );
                             shape.cubic_bezier_to(
                                 p(bulge_center, px(45.)),
@@ -205,8 +299,8 @@ pub fn titlebar(
                             );
                             shape.cubic_bezier_to(
                                 p(left + radius + left_tip, px(0.)),
-                                p(left - left_tip, px(40.)),
-                                p(left - left_tip, px(0.)),
+                                p(left - radius / 3. - left_tip, px(40.)),
+                                p(left - radius / 3. - left_tip, px(0.)),
                             );
                             shape.close();
                             if let Ok(path) = shape.build() {
@@ -299,13 +393,29 @@ pub fn titlebar(
                 let base = rgba(0x00000000);
                 let hover_tint =
                     Rgba::new(hover.color.red, hover.color.green, hover.color.blue, 0.55);
+                let label = div().child(label).with_animation(
+                    SharedString::from(format!(
+                        "titlebar-label-offset-{page:?}-{animation_version}"
+                    )),
+                    Animation::new(Duration::from_millis(1300)).with_easing(ease_in_out),
+                    move |element, progress| {
+                        let index = page.index() as f32;
+                        let start = (1. - (from - index).abs()).clamp(0., 1.);
+                        let end = if page == current_page { 1. } else { 0. };
+                        let motion = (progress / 0.62).min(1.);
+                        element
+                            .relative()
+                            .top(px(3. * (start + (end - start) * motion)))
+                    },
+                );
                 let button = div()
                     .id(SharedString::from(format!("titlebar-page-{page:?}")))
                     .tab_index(0)
                     .cursor_pointer()
                     .relative()
                     .w(menu_width / 4.)
-                    .h(px(40.))
+                    .h(px(34.))
+                    .rounded(px(13.))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -357,28 +467,13 @@ pub fn titlebar(
                     );
                 div()
                     .w(menu_width / 4.)
-                    .h(px(40.))
+                    .h(px(34.))
                     .flex_shrink_0()
                     .child(button)
-                    .with_animation(
-                        SharedString::from(format!(
-                            "titlebar-tab-offset-{page:?}-{animation_version}"
-                        )),
-                        Animation::new(Duration::from_millis(1300)).with_easing(ease_in_out),
-                        move |element, progress| {
-                            let index = page.index() as f32;
-                            let start = (1. - (from - index).abs()).clamp(0., 1.);
-                            let end = if page == current_page { 1. } else { 0. };
-                            let motion = (progress / 0.62).min(1.);
-                            element
-                                .relative()
-                                .top(px(5. * (start + (end - start) * motion)))
-                        },
-                    )
             }),
         );
     let menu_items = div()
-        .h(px(42.))
+        .h(px(34.))
         .w(menu_width)
         .flex()
         .items_center()
@@ -386,87 +481,28 @@ pub fn titlebar(
         .child(navigation);
 
     div()
-        .h(TITLEBAR_HEIGHT)
         .w_full()
-        .bg(surface)
-        .border_b_1()
-        .border_color(border)
+        .h(NAVIGATION_HEIGHT)
+        .flex_shrink_0()
         .flex()
         .items_center()
+        .justify_center()
         .child(
             div()
-                .id("titlebar-drag-region")
-                .window_control_area(WindowControlArea::Drag)
-                .flex_1()
-                .h_full()
-                .px(px(12.))
+                .w(menu_width + px(2.))
+                .h(px(36.))
+                .rounded(px(14.))
+                .border_1()
+                .border_color(border)
+                .bg(surface)
+                .shadow(vec![
+                    BoxShadow::new(px(0.), px(3.), rgba(0x00000030)).blur_radius(px(12.)),
+                ])
                 .flex()
                 .items_center()
-                .gap(px(8.))
-                .text_color(fg)
-                .child(icons::icon(icons::Icon::Logo, px(20.)).text_color(fg))
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Daymark"),
-                ),
+                .child(menu_items),
         )
-        .child(menu_items)
-        .child(icon_button(
-            "titlebar-settings",
-            icons::Icon::Settings,
-            hover,
-            active,
-            fg,
-            dark,
-            "Configurações",
-            TitlebarKeyboardAction::Settings,
-            on_keyboard_action.clone(),
-            on_settings,
-        ))
-        .child(icon_button(
-            "titlebar-minimize",
-            icons::Icon::Minus,
-            hover,
-            active,
-            fg,
-            dark,
-            "Minimizar",
-            TitlebarKeyboardAction::Minimize,
-            on_keyboard_action.clone(),
-            on_minimize,
-        ))
-        .child(icon_button(
-            "titlebar-maximize",
-            if maximized {
-                icons::Icon::Copy
-            } else {
-                icons::Icon::Square
-            },
-            hover,
-            active,
-            fg,
-            dark,
-            if maximized { "Restaurar" } else { "Maximizar" },
-            TitlebarKeyboardAction::ToggleMaximize,
-            on_keyboard_action.clone(),
-            on_toggle_maximize,
-        ))
-        .child(icon_button(
-            "titlebar-close",
-            icons::Icon::X,
-            hover,
-            active,
-            fg,
-            dark,
-            "Fechar",
-            TitlebarKeyboardAction::Close,
-            on_keyboard_action,
-            on_close,
-        ))
 }
-
 fn icon_button(
     id: &'static str,
     icon: icons::Icon,
