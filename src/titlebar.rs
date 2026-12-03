@@ -9,7 +9,7 @@ use gpui::*;
 use crate::icons;
 use crate::themes::{rgb, rgba};
 
-pub const TITLEBAR_HEIGHT: Pixels = px(48.);
+pub const TITLEBAR_HEIGHT: Pixels = px(44.);
 pub const NAVIGATION_HEIGHT: Pixels = px(60.);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +26,7 @@ pub enum NavigationPage {
     Routines,
     Editor,
     Account,
+    AnimationTest,
 }
 
 impl NavigationPage {
@@ -35,6 +36,7 @@ impl NavigationPage {
             Self::Routines => 1,
             Self::Editor => 2,
             Self::Account => 3,
+            Self::AnimationTest => 4,
         }
     }
 }
@@ -70,6 +72,7 @@ pub fn titlebar(
     maximized: bool,
     dark: bool,
     purple: bool,
+    settings_open: bool,
     on_settings: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_minimize: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_toggle_maximize: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -133,6 +136,7 @@ pub fn titlebar(
         .child(icon_button(
             "titlebar-settings",
             icons::Icon::Settings,
+            settings_open,
             hover,
             active,
             fg,
@@ -145,6 +149,7 @@ pub fn titlebar(
         .child(icon_button(
             "titlebar-minimize",
             icons::Icon::Minus,
+            false,
             hover,
             active,
             fg,
@@ -161,6 +166,7 @@ pub fn titlebar(
             } else {
                 icons::Icon::Square
             },
+            false,
             hover,
             active,
             fg,
@@ -173,6 +179,7 @@ pub fn titlebar(
         .child(icon_button(
             "titlebar-close",
             icons::Icon::X,
+            false,
             hover,
             active,
             fg,
@@ -207,8 +214,8 @@ pub fn navigation_bar(
     let on_navigate: Rc<dyn Fn(&NavigationPage, &mut Window, &mut App)> = Rc::new(on_navigate);
     let on_navigation_hover: Rc<dyn Fn(&(NavigationPage, bool), &mut Window, &mut App)> =
         Rc::new(on_navigation_hover);
-    let menu_width = (window_width - px(64.)).min(px(560.)).max(px(150.));
-    let tab_width = menu_width / 4.;
+    let menu_width = (window_width - px(64.)).min(px(700.)).max(px(150.));
+    let tab_width = menu_width / 5.;
     let from = indicator_from;
     let to = current_page.index() as f32;
     let selection_color = if purple {
@@ -383,6 +390,7 @@ pub fn navigation_bar(
                 ("Rotinas", NavigationPage::Routines),
                 ("Editor", NavigationPage::Editor),
                 ("Conta", NavigationPage::Account),
+                ("Animação", NavigationPage::AnimationTest),
             ]
             .into_iter()
             .map(|(label, page)| {
@@ -413,7 +421,7 @@ pub fn navigation_bar(
                     .tab_index(0)
                     .cursor_pointer()
                     .relative()
-                    .w(menu_width / 4.)
+                    .w(tab_width)
                     .h(px(34.))
                     .rounded(px(13.))
                     .flex_shrink_0()
@@ -436,8 +444,7 @@ pub fn navigation_bar(
                             cx.stop_propagation();
                         }
                     })
-                    .child(label)
-                    .with_animation(
+                    .child(div().absolute().inset_0().rounded(px(13.)).with_animation(
                         SharedString::from(format!("titlebar-page-hover-{page:?}-{hovered}")),
                         Animation::new(Duration::from_millis(180)).with_easing(ease_in_out),
                         move |element, progress| {
@@ -456,7 +463,7 @@ pub fn navigation_bar(
                                     div()
                                         .absolute()
                                         .bottom(px(3.))
-                                        .left(menu_width / 8. - underline_width / 2.)
+                                        .left(tab_width / 2. - underline_width / 2.)
                                         .w(underline_width)
                                         .h(px(2.))
                                         .rounded_full()
@@ -464,12 +471,9 @@ pub fn navigation_bar(
                                         .opacity(amount),
                                 )
                         },
-                    );
-                div()
-                    .w(menu_width / 4.)
-                    .h(px(34.))
-                    .flex_shrink_0()
-                    .child(button)
+                    ))
+                    .child(label);
+                div().w(tab_width).h(px(34.)).flex_shrink_0().child(button)
             }),
         );
     let menu_items = div()
@@ -506,6 +510,7 @@ pub fn navigation_bar(
 fn icon_button(
     id: &'static str,
     icon: icons::Icon,
+    animate_rotation: bool,
     hover: Rgba,
     active: Rgba,
     fg: Rgba,
@@ -515,6 +520,21 @@ fn icon_button(
     on_keyboard_action: Rc<dyn Fn(TitlebarKeyboardAction, &mut Window, &mut App)>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement + 'static {
+    let icon = icons::icon(icon, px(16.)).text_color(fg);
+    let icon = if animate_rotation {
+        icon.with_animation(
+            "settings-gear-open",
+            Animation::new(Duration::from_millis(650)).with_easing(ease_in_out),
+            |icon, progress| {
+                icon.with_transformation(Transformation::rotate(radians(
+                    progress * std::f32::consts::TAU,
+                )))
+            },
+        )
+        .into_any_element()
+    } else {
+        icon.into_any_element()
+    };
     div()
         .id(id)
         .occlude()
@@ -543,5 +563,5 @@ fn icon_button(
             }
         })
         .on_click(on_click)
-        .child(icons::icon(icon, px(16.)).text_color(fg))
+        .child(icon)
 }

@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use chrono::{Datelike, Duration, Local, NaiveDate};
 use std::time::Duration as StdDuration;
 use std::{cell::Cell, collections::HashMap, rc::Rc};
@@ -39,6 +41,8 @@ const MAX_TASK_TITLE_CHARS: usize = 48;
 const MAX_TASK_DESCRIPTION_CHARS: usize = 500;
 const PAGE_SIZE: usize = 20;
 
+actions!(daymark_navigation, [FocusNext, FocusPrevious]);
+
 pub(crate) fn text(content: impl IntoElement) -> Div {
     div().child(content)
 }
@@ -46,6 +50,12 @@ pub(crate) fn text(content: impl IntoElement) -> Div {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if !args.is_empty() {
+        #[cfg(windows)]
+        unsafe {
+            windows_sys::Win32::System::Console::AttachConsole(
+                windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
+            );
+        }
         std::process::exit(task_cli::run_cli(&args));
     }
     #[cfg(windows)]
@@ -61,6 +71,12 @@ fn main() {
         .with_assets(icons::Assets)
         .run(move |cx| {
             cx.bind_keys(default_bindings().as_keybindings(Some(DEFAULT_INPUT_CONTEXT)));
+            cx.bind_keys([
+                KeyBinding::new("tab", FocusNext, None),
+                KeyBinding::new("shift-tab", FocusPrevious, None),
+                KeyBinding::new("tab", FocusNext, Some(DEFAULT_INPUT_CONTEXT)),
+                KeyBinding::new("shift-tab", FocusPrevious, Some(DEFAULT_INPUT_CONTEXT)),
+            ]);
             let display_bounds = cx
                 .primary_display()
                 .map(|display| display.bounds())
@@ -247,7 +263,17 @@ enum Field {
     Duration,
     RoutineEnd,
     RoutineInterval,
-    Profile,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum EditorStop {
+    Field(Field),
+    Day(usize),
+    Frequency,
+    Routine,
+    Space,
+    Save,
+    Cancel,
 }
 #[derive(Clone, Copy, PartialEq)]
 enum TaskStatusFilter {
@@ -283,7 +309,16 @@ enum WindowControlAction {
     Close,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AddButtonKind {
+    Task,
+    Theme,
+}
+
 struct Planner {
+    startup_animation: bool,
+    add_button_hovered: Option<AddButtonKind>,
+    add_button_pressed: Option<AddButtonKind>,
     current_page: titlebar::NavigationPage,
     navigation_indicator_from: f32,
     navigation_indicator_position: Rc<Cell<f32>>,
@@ -294,8 +329,6 @@ struct Planner {
     profile_uid: uuid::Uuid,
     profile_photo: Option<String>,
     account_photo_loading: bool,
-    profile_name_draft: String,
-    profile_error: Option<String>,
     account_name_input: Entity<EditableTextState>,
     account_email_input: Entity<EditableTextState>,
     account_error: Option<String>,
@@ -334,6 +367,7 @@ struct Planner {
     system_appearance_subscription: Option<Subscription>,
     editor_open: bool,
     editor: Option<usize>,
+    editor_tab_stop: Option<EditorStop>,
     draft_title: String,
     draft_description: String,
     title_input: Entity<EditableTextState>,
@@ -521,24 +555,6 @@ impl Planner {
         }
     }
 
-    fn save_profile(&mut self, cx: &mut Context<Self>) {
-        let profile_name = self.profile_name_draft.trim();
-        if profile_name.is_empty() {
-            self.profile_error = Some("Informe um nome de perfil.".into());
-            return;
-        }
-        self.profile_name = profile_name.to_string();
-        self.profile_name_draft = self.profile_name.clone();
-        self.profile_error = None;
-        self.active_field = Field::Idle;
-        self.persist_preferences();
-        if self.current_page == titlebar::NavigationPage::Account {
-            let name = self.profile_name.clone();
-            self.account_name_input
-                .update(cx, |input, cx| input.emplace(&name, cx));
-        }
-    }
-
     fn save_account(&mut self, cx: &mut Context<Self>) {
         let name = self.account_name_input.read(cx).as_str().trim().to_string();
         let email = self
@@ -570,7 +586,6 @@ impl Planner {
                 self.profile_email = previous_email;
                 self.account_error = Some(error);
             } else {
-                self.profile_name_draft = self.profile_name.clone();
                 self.account_error = None;
                 self.account_saved = true;
             }
@@ -729,7 +744,7 @@ impl Planner {
                 .map(|minutes| {
                     self.draft_routine_interval = minutes.to_string();
                 }),
-            Field::Idle | Field::Title | Field::Description | Field::Profile => Ok(()),
+            Field::Idle | Field::Title | Field::Description => Ok(()),
         };
         match result {
             Ok(()) => {
@@ -745,6 +760,16 @@ impl Planner {
     }
 
     fn new(cx: &mut Context<Self>) -> Self {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(StdDuration::from_millis(2800))
+                .await;
+            let _ = this.update(cx, |planner, cx| {
+                planner.startup_animation = false;
+                cx.notify();
+            });
+        })
+        .detach();
         #[cfg(windows)]
         let (command_tx, command_rx) = async_channel::unbounded();
         #[cfg(not(windows))]
@@ -944,6 +969,9 @@ impl Planner {
             }),
         ];
         Self {
+            startup_animation: true,
+            add_button_hovered: None,
+            add_button_pressed: None,
             current_page: titlebar::NavigationPage::Tasks,
             navigation_indicator_from: 0.,
             navigation_indicator_position: Rc::new(Cell::new(0.)),
@@ -954,8 +982,6 @@ impl Planner {
             profile_uid: preferences.profile_uid,
             profile_photo: preferences.profile_photo,
             account_photo_loading: false,
-            profile_name_draft: preferences.profile_name,
-            profile_error: None,
             account_name_input,
             account_email_input,
             account_error: None,
@@ -1000,6 +1026,7 @@ impl Planner {
             system_appearance_subscription: None,
             editor_open: false,
             editor: None,
+            editor_tab_stop: None,
             draft_title: String::new(),
             draft_description: String::new(),
             title_input,
@@ -1059,6 +1086,7 @@ impl Planner {
 
     fn open_editor(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         self.editor_open = true;
+        self.editor_tab_stop = None;
         self.description_scroll.set_offset(point(px(0.), px(0.)));
         self.description_scroll_drag = None;
         self.date_picker_open = false;
@@ -1314,6 +1342,121 @@ impl Planner {
         }
     }
 
+    fn move_editor_focus(&mut self, backwards: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let mut stops = vec![
+            EditorStop::Field(Field::Title),
+            EditorStop::Field(Field::Description),
+        ];
+        if self.draft_routine {
+            stops.extend((0..7).map(EditorStop::Day));
+            stops.push(EditorStop::Frequency);
+            stops.push(EditorStop::Field(Field::Time));
+            if !self.draft_routine_once {
+                stops.push(EditorStop::Field(Field::RoutineEnd));
+                stops.push(EditorStop::Field(Field::RoutineInterval));
+            }
+        } else {
+            stops.extend([
+                EditorStop::Field(Field::Date),
+                EditorStop::Field(Field::Time),
+                EditorStop::Field(Field::Duration),
+            ]);
+        }
+        if self.editor.is_none() {
+            stops.push(EditorStop::Routine);
+        }
+        stops.extend([EditorStop::Space, EditorStop::Cancel, EditorStop::Save]);
+        let current = if self.title_input.focus_handle(cx).is_focused(window) {
+            Some(EditorStop::Field(Field::Title))
+        } else if self.description_input.focus_handle(cx).is_focused(window) {
+            Some(EditorStop::Field(Field::Description))
+        } else {
+            self.editor_tab_stop
+                .or(Some(EditorStop::Field(self.active_field)))
+        };
+        let next =
+            match current.and_then(|stop| stops.iter().position(|candidate| *candidate == stop)) {
+                Some(index) if backwards => (index + stops.len() - 1) % stops.len(),
+                Some(index) => (index + 1) % stops.len(),
+                None if backwards => stops.len() - 1,
+                None => 0,
+            };
+        if matches!(
+            self.active_field,
+            Field::Date
+                | Field::Time
+                | Field::Duration
+                | Field::RoutineEnd
+                | Field::RoutineInterval
+        ) {
+            self.validate_field(self.active_field);
+        }
+        let stop = stops[next];
+        self.editor_tab_stop = Some(stop);
+        self.date_picker_open = false;
+        if let EditorStop::Field(field) = stop {
+            self.active_field = field;
+            self.select_active_draft();
+            match field {
+                Field::Title => window.focus(&self.title_input.focus_handle(cx), cx),
+                Field::Description => window.focus(&self.description_input.focus_handle(cx), cx),
+                _ => self.focus.focus(window, cx),
+            }
+        } else {
+            self.active_field = Field::Idle;
+            self.focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn activate_editor_control(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if event.is_held || !matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+            return false;
+        }
+        match self.editor_tab_stop {
+            Some(EditorStop::Day(day)) => {
+                self.draft_routine_days[day] = !self.draft_routine_days[day]
+            }
+            Some(EditorStop::Frequency) => self.draft_routine_once = !self.draft_routine_once,
+            Some(EditorStop::Routine) => self.draft_routine = !self.draft_routine,
+            Some(EditorStop::Space) => {
+                self.draft_space = if self.draft_space == Space::Work {
+                    Space::Personal
+                } else {
+                    Space::Work
+                }
+            }
+            Some(EditorStop::Save) => {
+                self.save_task(cx);
+                if self.editor_error.is_some() {
+                    self.editor_tab_stop = None;
+                    match self.active_field {
+                        Field::Title => window.focus(&self.title_input.focus_handle(cx), cx),
+                        Field::Description => {
+                            window.focus(&self.description_input.focus_handle(cx), cx)
+                        }
+                        _ => self.focus.focus(window, cx),
+                    }
+                }
+            }
+            Some(EditorStop::Cancel) => {
+                self.editor_open = false;
+                self.editor = None;
+                self.editor_error = None;
+                self.editor_tab_stop = None;
+                self.date_picker_open = false;
+            }
+            _ => return false,
+        }
+        cx.notify();
+        true
+    }
+
     fn edit_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
@@ -1325,30 +1468,14 @@ impl Planner {
             self.close_action_menu(cx);
             return;
         }
-        if self.settings_open && self.active_field != Field::Profile {
+        if self.settings_open {
             if key == "escape" {
                 self.settings_open = false;
             }
             return;
         }
         if !self.editor_open {
-            match self.active_field {
-                Field::Idle => return,
-                Field::Profile => match key {
-                    "escape" => {
-                        self.profile_name_draft = self.profile_name.clone();
-                        self.profile_error = None;
-                        self.active_field = Field::Idle;
-                        return;
-                    }
-                    "enter" => {
-                        self.save_profile(cx);
-                        return;
-                    }
-                    _ => {}
-                },
-                _ => return,
-            }
+            return;
         }
         if key == "escape" {
             if self.date_picker_open {
@@ -1454,7 +1581,6 @@ impl Planner {
                     Field::Duration => self.draft_duration = value,
                     Field::RoutineEnd => self.draft_routine_end = value,
                     Field::RoutineInterval => self.draft_routine_interval = value,
-                    Field::Profile => self.profile_name_draft = value,
                     _ => return,
                 }
                 match field {
@@ -1478,11 +1604,7 @@ impl Planner {
                     }
                     _ => {}
                 }
-                if field == Field::Profile {
-                    self.profile_error = None;
-                } else {
-                    self.editor_error = None;
-                }
+                self.editor_error = None;
                 return;
             }
         }
@@ -1496,7 +1618,6 @@ impl Planner {
             Field::RoutineEnd => &mut self.draft_routine_end,
             Field::RoutineInterval => &mut self.draft_routine_interval,
             Field::Idle => return,
-            Field::Profile => &mut self.profile_name_draft,
         };
         let mut chars: Vec<char> = target.chars().collect();
         let len = chars.len();
@@ -1605,11 +1726,7 @@ impl Planner {
                 self.date_picker_month = first_of_month(date);
             }
         }
-        if field == Field::Profile {
-            self.profile_error = None;
-        } else {
-            self.editor_error = None;
-        }
+        self.editor_error = None;
     }
 
     fn active_draft(&self) -> &str {
@@ -1622,7 +1739,6 @@ impl Planner {
             Field::RoutineEnd => &self.draft_routine_end,
             Field::RoutineInterval => &self.draft_routine_interval,
             Field::Idle => "",
-            Field::Profile => &self.profile_name_draft,
         }
     }
 
@@ -1937,7 +2053,15 @@ impl Planner {
         cx.notify();
     }
     fn toggle_settings(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_settings(window, cx);
+        self.toggle_settings_state(window, cx);
+    }
+
+    fn toggle_settings_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open {
+            self.close_settings(window, cx);
+        } else {
+            self.open_settings(window, cx);
+        }
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1956,10 +2080,6 @@ impl Planner {
     }
 
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_field == Field::Profile {
-            self.save_profile(cx);
-            self.active_field = Field::Idle;
-        }
         self.settings_open = false;
         self.settings_overlay = None;
         self.focus.focus(window, cx);
@@ -2070,7 +2190,7 @@ impl Planner {
         let (week_count, day_height) = agenda_calendar_metrics(month, compact, window_height);
         let mut counts = HashMap::<NaiveDate, usize>::new();
         for task in &self.tasks {
-            if task.routine.is_none() && task.routine_id.is_none() {
+            if !task.done && task.routine.is_none() && task.routine_id.is_none() {
                 if let Some(date) = task.date {
                     *counts.entry(date).or_default() += 1;
                 }
@@ -2512,13 +2632,7 @@ impl Planner {
         };
         cx.notify();
     }
-    fn set_widget_position(
-        &mut self,
-        position: WidgetPosition,
-        _: &ClickEvent,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn set_widget_position(&mut self, position: WidgetPosition, cx: &mut Context<Self>) {
         if self.widget_position != position {
             self.widget_position = position;
             self.persist_preferences();
@@ -2562,6 +2676,7 @@ impl Planner {
         if !self.validate_field(self.active_field) {
             return;
         }
+        self.editor_tab_stop = None;
         self.active_field = field;
         self.date_picker_open = false;
         if field == Field::Description {
@@ -2580,6 +2695,7 @@ impl Planner {
         if self.active_field != Field::Date && !self.validate_field(self.active_field) {
             return;
         }
+        self.editor_tab_stop = None;
         self.active_field = Field::Date;
         let today = Local::now().date_naive();
         self.date_picker_month = task_input::parse_date(&self.draft_date, today)
@@ -2615,15 +2731,6 @@ impl Planner {
         cx.notify();
     }
 
-    fn edit_profile(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.profile_name_draft = self.profile_name.clone();
-        self.profile_error = None;
-        self.active_field = Field::Profile;
-        self.draft_cursor = self.profile_name_draft.chars().count();
-        self.draft_select_all = false;
-        self.focus.focus(window, cx);
-        cx.notify();
-    }
     fn toggle_done(
         &mut self,
         index: usize,
@@ -3738,26 +3845,18 @@ impl Render for Planner {
                                         ),
                                 ),
                             )
-                            .child(
-                                div()
-                                    .id("add-top")
-                                    .tab_index(0)
-                                    .cursor_pointer()
-                                    .size(px(40.))
-                                    .rounded(px(10.))
-                                    .bg(cta)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_color(cta_text)
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_size(px(20.))
-                                    .hover(move |style| style.bg(cta_hover))
-                                    .active(move |style| style.bg(cta_pressed))
-                                    .focus(move |style| style.border_1().border_color(strong))
-                                    .on_click(cx.listener(|this, e, w, cx| this.add(e, w, cx)))
-                                    .child("+"),
-                            ),
+                            .child(animated_add_button(
+                                "add-top",
+                                AddButtonKind::Task,
+                                self.add_button_hovered == Some(AddButtonKind::Task),
+                                self.add_button_pressed == Some(AddButtonKind::Task),
+                                cta,
+                                cta_hover,
+                                cta_pressed,
+                                cta_text,
+                                strong,
+                                cx,
+                            )),
                     ),
             )
             .children(self.persistence_error.as_ref().map(|error| {
@@ -4154,7 +4253,9 @@ impl Render for Planner {
         let planner = cx.entity();
         let keyboard_action = move |action, window: &mut Window, cx: &mut App| {
             let _ = planner.update(cx, |this, cx| match action {
-                titlebar::TitlebarKeyboardAction::Settings => this.open_settings(window, cx),
+                titlebar::TitlebarKeyboardAction::Settings => {
+                    this.toggle_settings_state(window, cx)
+                }
                 titlebar::TitlebarKeyboardAction::Minimize => {
                     this.window_control(WindowControlAction::Minimize, window, cx)
                 }
@@ -4216,6 +4317,7 @@ impl Render for Planner {
             maximized,
             dark,
             purple,
+            self.settings_open,
             settings_click,
             minimize_click,
             maximize_click,
@@ -4231,8 +4333,34 @@ impl Render for Planner {
             .flex_col()
             .relative()
             .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &FocusNext, window, cx| {
+                if this.editor_open && !this.settings_open {
+                    this.move_editor_focus(false, window, cx);
+                } else {
+                    window.focus_next(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FocusPrevious, window, cx| {
+                if this.editor_open && !this.settings_open {
+                    this.move_editor_focus(true, window, cx);
+                } else {
+                    window.focus_prev(cx);
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.editor_open && this.editor_tab_stop.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .on_key_down(cx.listener(|this, event, window, cx| {
                 if !this.settings_open {
+                    if this.editor_open && this.activate_editor_control(event, window, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
                     if this.editor_open {
                         if this.title_input.focus_handle(cx).is_focused(window) {
                             this.active_field = Field::Title;
@@ -4449,14 +4577,10 @@ impl Render for Planner {
                     .child(div().w_full().flex().items_center().justify_between()
                         .child(div().text_size(px(24.)).font_weight(FontWeight::BOLD).child("Editor de temas"))
                         .children(self.theme_draft.is_none().then(|| {
-                            div().id("theme-new").tab_index(0).cursor_pointer().size(px(40.))
-                                .rounded(px(10.)).bg(cta).flex().items_center().justify_center()
-                                .text_color(cta_text).font_weight(FontWeight::BOLD).text_size(px(20.))
-                                .hover(move |style| style.bg(cta_hover))
-                                .active(move |style| style.bg(cta_pressed))
-                                .focus(move |style| style.border_1().border_color(strong))
-                                .on_click(cx.listener(|this, _, _, cx| this.open_theme_editor(None, cx)))
-                                .child("+")
+                            animated_add_button("theme-new", AddButtonKind::Theme,
+                                self.add_button_hovered == Some(AddButtonKind::Theme),
+                                self.add_button_pressed == Some(AddButtonKind::Theme),
+                                cta, cta_hover, cta_pressed, cta_text, strong, cx)
                         })));
                 if let Some(draft) = self.theme_draft.clone() {
                     let selected = self.theme_color_selected;
@@ -4467,12 +4591,12 @@ impl Render for Planner {
                             .child("Selecione uma cor na roda ou digite o valor hexadecimal. A prévia aparece enquanto você edita."))
                         .child(div().flex().gap(px(14.)).items_center()
                             .child(div().w(px(240.)).h(px(38.)).px(px(10.)).rounded(px(7.)).border_1().border_color(border).bg(panel).overflow_hidden()
-                                .flex().items_center().child(text_input("theme-name").state(self.theme_name_input.downgrade())
+                                .flex().items_center().child(text_input("theme-name").state(self.theme_name_input.downgrade()).track_focus(&self.theme_name_input.focus_handle(cx)).tab_index(0)
                                     .placeholder("Nome do tema").placeholder_color(muted).caret_color(rgb_to_hsla(fg))
                                     .w_full().h(px(22.)).min_h_auto().whitespace_nowrap().text_size(px(13.)).text_color(fg)))
                             .child(div().text_size(px(13.)).text_color(muted).child(selected_name))
                             .child(div().w(px(115.)).h(px(38.)).px(px(10.)).rounded(px(7.)).border_1().border_color(border).bg(panel).overflow_hidden()
-                                .flex().items_center().child(text_input("theme-color").state(self.theme_color_input.downgrade())
+                                .flex().items_center().child(text_input("theme-color").state(self.theme_color_input.downgrade()).track_focus(&self.theme_color_input.focus_handle(cx)).tab_index(0)
                                     .placeholder("#RRGGBB").placeholder_color(muted).caret_color(rgb_to_hsla(fg))
                                     .w_full().h(px(22.)).min_h_auto().whitespace_nowrap().text_size(px(13.)).text_color(fg)))
                             .child(button("theme-reset-color", "Restaurar cor").on_click(cx.listener(|this, _, _, cx| {
@@ -4578,15 +4702,21 @@ impl Render for Planner {
                 }
                 page.into_any_element()
             },
+            titlebar::NavigationPage::AnimationTest => {
+                div().relative().flex().flex_col().flex_1().min_h(px(0.))
+                    .child(content)
+                    .child(startup_screen(dark, today, true, window.bounds().size))
+                    .into_any_element()
+            },
             titlebar::NavigationPage::Account => {
                 let field = |label: &'static str, id: &'static str, placeholder: &'static str,
-                             state: WeakEntity<EditableTextState>, focused: bool| {
+                             state: WeakEntity<EditableTextState>, focus: FocusHandle, focused: bool| {
                     div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(8.))
                         .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(fg).child(label))
                         .child(div().w_full().h(px(46.)).px(px(14.)).rounded(px(9.)).border_1()
                             .border_color(if focused { strong } else { border })
                             .bg(raised).overflow_hidden().flex().items_center()
-                            .child(text_input(id).state(state).placeholder(placeholder).placeholder_color(muted)
+                            .child(text_input(id).state(state).track_focus(&focus).tab_index(0).placeholder(placeholder).placeholder_color(muted)
                                 .caret_color(rgb_to_hsla(fg)).selection_color(rgb_to_hsla(accent))
                                 .w_full().h(px(22.)).min_h_auto().whitespace_nowrap().text_size(px(14.)).text_color(fg)))
                 };
@@ -4636,25 +4766,24 @@ impl Render for Planner {
                                                 .child(if self.account_photo_loading { "Carregando..." } else if self.profile_photo.is_some() { "Alterar foto" } else { "Adicionar foto" }))
                                             .children((self.profile_photo.is_some() && !self.account_photo_loading).then(||
                                                 div().id("account-remove-photo").cursor_pointer().text_size(px(12.))
-                                                    .text_color(muted).hover(move |style| style.text_color(fg))
+                                                    .text_color(if dark { rgb(0xF1A194) } else { rgb(0xB33D32) })
+                                                    .hover(move |style| style.text_color(if dark { rgb(0xFFC1B8) } else { rgb(0x87291F) }))
                                                     .on_click(cx.listener(|this, _, _, cx| this.remove_profile_photo(cx)))
-                                                    .child("Remover foto")))))
-                                    .child(div().px(px(10.)).py(px(6.)).rounded_full().bg(raised)
-                                        .text_size(px(11.)).text_color(muted).child("Perfil local")))
+                                                    .child("Remover foto"))))))
                                 .child(div().w_full().h(px(1.)).bg(border))
                                 .child(div().p(px(if compact { 14. } else { 24. })).flex().flex_col().gap(px(if compact { 10. } else { 18. }))
                                     .child(div().flex().flex_col().gap(px(4.))
                                         .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("Informações pessoais"))
                                         .child(div().text_size(px(12.)).text_color(muted).child("Edite como seus dados aparecem no aplicativo.")))
                                     .child(div().flex().gap(px(16.)).when(stacked_fields, |row| row.flex_col())
-                                        .child(field("Nome", "account-name", "Seu nome", self.account_name_input.downgrade(), name_focused))
-                                        .child(field("E-mail", "account-email", "Seu e-mail", self.account_email_input.downgrade(), email_focused)))
+                                        .child(field("Nome", "account-name", "Seu nome", self.account_name_input.downgrade(), self.account_name_input.focus_handle(cx), name_focused))
+                                        .child(field("E-mail", "account-email", "Seu e-mail", self.account_email_input.downgrade(), self.account_email_input.focus_handle(cx), email_focused)))
                                     .children(warning.map(|message| div().px(px(12.)).py(px(10.)).rounded(px(8.))
                                         .bg(if dark { rgb(0x39231F) } else { rgb(0xFCEAE6) })
                                         .text_size(px(12.)).text_color(if dark { rgb(0xF1A194) } else { rgb(0xA43D2B) }).child(message)))
                                     .child(div().flex().items_center().justify_between().gap(px(12.))
                                         .child(div().text_size(px(12.)).text_color(muted)
-                                            .child(if self.account_saved { "Alterações salvas." } else { "As alterações são salvas neste dispositivo." }))
+                                            .child(if self.account_saved { "Alterações salvas." } else { "" }))
                                         .child(div().id("account-save").cursor_pointer().px(px(18.)).py(px(11.))
                                             .rounded(px(8.)).bg(cta).text_color(cta_text).text_size(px(13.)).font_weight(FontWeight::BOLD)
                                             .hover(move |style| style.bg(cta_hover)).active(move |style| style.bg(cta_pressed))
@@ -4665,7 +4794,7 @@ impl Render for Planner {
                                     .child(icons::icon(icons::Icon::User, px(20.)).text_color(muted)))
                                 .child(div().min_w(px(0.)).flex_1().flex().flex_col().gap(px(4.))
                                     .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("Identificador da conta"))
-                                    .child(div().text_size(px(12.)).text_color(muted).child("UID · salvo localmente neste dispositivo"))
+                                    .child(div().text_size(px(12.)).text_color(muted).child("UID"))
                                     .child(div().w_full().truncate().text_size(px(12.)).text_color(fg).child(self.profile_uid.to_string()))))))
                     .into_any_element()
             },
@@ -4747,6 +4876,7 @@ impl Render for Planner {
                     .enumerate()
                     .map(|(index, label)| {
                         let selected = self.draft_routine_days[index];
+                        let keyboard_focused = self.editor_tab_stop == Some(EditorStop::Day(index));
                         div()
                             .id(SharedString::from(format!("routine-day-{index}")))
                             .cursor_pointer()
@@ -4754,7 +4884,13 @@ impl Render for Planner {
                             .py(px(6.))
                             .rounded(px(6.))
                             .border_1()
-                            .border_color(if selected { strong } else { border })
+                            .border_color(if keyboard_focused {
+                                fg
+                            } else if selected {
+                                strong
+                            } else {
+                                border
+                            })
                             .bg(if selected { accent } else { raised })
                             .text_color(if selected { rgb(0x23262B) } else { fg })
                             .text_size(px(11.))
@@ -4802,6 +4938,7 @@ impl Render for Planner {
                 self.draft_cursor,
                 self.draft_select_all,
                 self.editor.is_some(),
+                self.editor_tab_stop,
                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
                     this.active_field = Field::Title;
                     this.date_picker_open = false;
@@ -4982,8 +5119,230 @@ impl Render for Planner {
                     ),
             );
         }
+        if self.startup_animation {
+            root = root.child(startup_screen(dark, today, false, window.bounds().size));
+        }
         root
     }
+}
+
+fn startup_screen(
+    dark: bool,
+    today: NaiveDate,
+    repeat: bool,
+    window_size: Size<Pixels>,
+) -> impl IntoElement {
+    let background = if dark { rgb(0x101214) } else { rgb(0xF5F6F7) };
+    let panel = if dark { rgb(0x24282D) } else { rgb(0xFFFFFF) };
+    let line = if dark { rgb(0x424A53) } else { rgb(0xDCE1E6) };
+    let foreground = if dark { rgb(0xECEEF1) } else { rgb(0x22252A) };
+    let muted = if dark { rgb(0xA5ABB4) } else { rgb(0x77808A) };
+    let accent = rgb(0xE2675B);
+    div()
+        .absolute()
+        .inset_0()
+        .occlude()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(div().w(px(340.)).h(px(330.)).relative().with_animation(
+            if repeat {
+                "startup-dart-preview"
+            } else {
+                "startup-dart"
+            },
+            if repeat {
+                Animation::new(StdDuration::from_millis(2800)).repeat()
+            } else {
+                Animation::new(StdDuration::from_millis(2800))
+            },
+            move |element, progress| {
+                let entrance = (progress / 0.22).clamp(0., 1.);
+                let entrance = 1. - (1. - entrance).powi(3);
+                let flight = ((progress - 0.24) / 0.12).clamp(0., 1.);
+                let flight = flight * flight;
+                let impact = ((progress - 0.36) / 0.16).clamp(0., 1.);
+                let fade = ((0.78 - progress) / 0.12).clamp(0., 1.);
+                let days = (0..21).map(|index| {
+                    let selected = index == 16;
+                    let number = (today + Duration::days(index as i64 - 16)).day();
+                    div()
+                        .absolute()
+                        .left(px(18. + (index % 7) as f32 * 30.))
+                        .top(px(64.
+                            + (index / 7) as f32 * 31.
+                            + ((index % 7) as f32 - 3.) * 1.5))
+                        .size(px(28.))
+                        .rounded(px(7.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(if selected {
+                            lerp_rgba(panel, accent, impact)
+                        } else {
+                            panel
+                        })
+                        .text_color(if selected && impact > 0.5 {
+                            rgb(0xFFFFFF)
+                        } else {
+                            muted
+                        })
+                        .text_size(px(11.))
+                        .child(number.to_string())
+                });
+                let days = days.collect::<Vec<_>>();
+                let calendar = div()
+                    .absolute()
+                    .left(px(48.))
+                    .top(px(34. + (1. - entrance) * 15.))
+                    .w(px(244.))
+                    .h(px(196.))
+                    .opacity(entrance)
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, _| {
+                                let p = |x, y| bounds.origin + point(px(x), px(y));
+                                let mut edge = PathBuilder::fill();
+                                edge.move_to(p(20., 3.));
+                                edge.line_to(p(224., 17.));
+                                edge.cubic_bezier_to(p(235., 29.), p(231., 18.), p(235., 22.));
+                                edge.line_to(p(235., 167.));
+                                edge.cubic_bezier_to(p(224., 179.), p(235., 174.), p(231., 178.));
+                                edge.line_to(p(20., 193.));
+                                edge.cubic_bezier_to(p(3., 178.), p(10., 194.), p(3., 189.));
+                                edge.line_to(p(3., 18.));
+                                edge.cubic_bezier_to(p(20., 3.), p(3., 7.), p(10., 2.));
+                                edge.close();
+                                if let Ok(path) = edge.build() {
+                                    window.paint_path(path, line);
+                                }
+                                let mut face = PathBuilder::fill();
+                                face.move_to(p(23., 6.));
+                                face.line_to(p(223., 20.));
+                                face.cubic_bezier_to(p(232., 30.), p(229., 20.), p(232., 24.));
+                                face.line_to(p(232., 166.));
+                                face.cubic_bezier_to(p(223., 176.), p(232., 172.), p(229., 176.));
+                                face.line_to(p(23., 190.));
+                                face.cubic_bezier_to(p(10., 177.), p(15., 191.), p(10., 186.));
+                                face.line_to(p(10., 19.));
+                                face.cubic_bezier_to(p(23., 6.), p(10., 10.), p(15., 5.));
+                                face.close();
+                                if let Ok(path) = face.build() {
+                                    window.paint_path(path, panel);
+                                }
+                                let mut divider = PathBuilder::stroke(px(1.));
+                                divider.move_to(p(11., 51.));
+                                divider.line_to(p(231., 60.));
+                                if let Ok(path) = divider.build() {
+                                    window.paint_path(path, line);
+                                }
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(24.))
+                            .top(px(23.))
+                            .text_color(foreground)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(13.))
+                            .child(month_pt(today)),
+                    )
+                    .child(
+                        div().absolute().left(px(196.)).top(px(31.)).child(
+                            icons::icon(icons::Icon::CalendarDays, px(17.)).text_color(muted),
+                        ),
+                    )
+                    .children(days);
+                let dart = svg()
+                    .path("icons/dart.svg")
+                    .size(px(48.))
+                    .text_color(accent);
+                element
+                    .opacity(fade)
+                    .child(calendar)
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(132. + (1. - flight) * 180.))
+                            .top(px(149.))
+                            .opacity(if progress < 0.24 { 0. } else { 1. })
+                            .child(dart),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(267.))
+                            .w_full()
+                            .text_center()
+                            .text_color(foreground)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(20.))
+                            .child("Daymark"),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(296.))
+                            .w_full()
+                            .text_center()
+                            .text_color(muted)
+                            .text_size(px(12.))
+                            .child("Organize o seu dia."),
+                    )
+            },
+        ))
+        .with_animation(
+            if repeat {
+                "startup-reveal-preview"
+            } else {
+                "startup-reveal"
+            },
+            if repeat {
+                Animation::new(StdDuration::from_millis(2800)).repeat()
+            } else {
+                Animation::new(StdDuration::from_millis(2800))
+            },
+            move |element, progress| {
+                let t = ((progress - 0.64) / 0.36).clamp(0., 1.);
+                let expansion = t * t * (3. - 2. * t);
+                let backdrop = (1. - (expansion * 1.35)).clamp(0., 1.);
+                let width = window_size.width;
+                let height = if repeat {
+                    (window_size.height - titlebar::TITLEBAR_HEIGHT - titlebar::NAVIGATION_HEIGHT)
+                        .max(px(0.))
+                } else {
+                    window_size.height
+                };
+                let start_x = (width - px(340.)) / 2. + px(48.);
+                let start_y = (height - px(330.)) / 2. + px(34.);
+                element
+                    .bg(Rgba::new(
+                        background.color.red,
+                        background.color.green,
+                        background.color.blue,
+                        backdrop,
+                    ))
+                    .children((t > 0.).then(|| {
+                        div()
+                            .absolute()
+                            .left(start_x * (1. - expansion))
+                            .top(start_y * (1. - expansion))
+                            .w(px(244.) + (width - px(244.)) * expansion)
+                            .h(px(196.) + (height - px(196.)) * expansion)
+                            .rounded(px(16. * (1. - expansion)))
+                            .bg(panel)
+                            .border_1()
+                            .border_color(line)
+                            .shadow_lg()
+                            .opacity((1. - expansion).powf(1.7))
+                    }))
+            },
+        )
 }
 
 struct SettingsOverlay {
@@ -4995,7 +5354,6 @@ struct SettingsOverlay {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsSection {
-    Profile,
     Appearance,
     Widget,
     System,
@@ -5007,7 +5365,7 @@ impl SettingsOverlay {
         Self {
             planner,
             focus: cx.focus_handle(),
-            section: SettingsSection::Profile,
+            section: SettingsSection::Appearance,
             _subscription,
         }
     }
@@ -5049,9 +5407,6 @@ impl Render for SettingsOverlay {
         let startup_enabled = planner.startup_enabled;
         let startup_error = planner.startup_error.clone();
         let preferences_error = planner.preferences_error.clone();
-        let profile_error = planner.profile_error.clone();
-        let profile_name = planner.profile_name_draft.clone();
-        let profile_is_active = planner.active_field == Field::Profile;
         let compact_mode = planner.compact_mode;
         let corner = planner.widget_position;
         let widget_always_on_top = planner.widget_always_on_top;
@@ -5098,63 +5453,14 @@ impl Render for SettingsOverlay {
         } else {
             rgb(0x666D77)
         };
-        let cta = if purple {
-            rgb(0xD5C3F4)
-        } else if dark {
-            rgb(0xE3E6EA)
-        } else {
-            rgb(0xE2E5E9)
-        };
-        let cta_text = if dark { rgb(0x17191C) } else { rgb(0x23262B) };
-        let cta_hover = if purple {
-            rgb(0xE6D8FF)
-        } else if dark {
-            rgb(0xF2F3F5)
-        } else {
-            rgb(0xD6DBE1)
-        };
-        let cta_pressed = if purple {
-            rgb(0xBEA7E5)
-        } else if dark {
-            rgb(0xD6DBE1)
-        } else {
-            rgb(0xC8CDD4)
-        };
         let narrow_settings = window.bounds().size.width < px(560.);
         let header_left = if narrow_settings { px(20.) } else { px(70.) };
         let body_gutter = if narrow_settings { px(12.) } else { px(35.) };
         let content_inset = if narrow_settings { px(0.) } else { px(11.) };
 
-        let profile_entity = self.planner.clone();
-        let profile_focus = self.focus.clone();
-        let profile_click = move |event: &ClickEvent, window: &mut Window, cx: &mut App| {
-            let _ = profile_entity.update(cx, |planner, cx| {
-                planner.edit_profile(event, window, cx);
-            });
-            profile_focus.focus(window, cx);
-        };
-        let profile_blur_entity = self.planner.clone();
-        let profile_blur = move |_: &MouseDownEvent, _: &mut Window, cx: &mut App| {
-            let _ = profile_blur_entity.update(cx, |planner, cx| {
-                planner.save_profile(cx);
-                cx.notify();
-            });
-        };
-        let profile_save_entity = self.planner.clone();
-        let profile_save = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-            let _ = profile_save_entity.update(cx, |planner, cx| {
-                planner.save_profile(cx);
-                cx.notify();
-            });
-        };
-
         let theme_entity = self.planner.clone();
         let compact_entity = self.planner.clone();
-        let corner_top_left = self.planner.clone();
-        let corner_top_right = self.planner.clone();
-        let corner_bottom_left = self.planner.clone();
-        let corner_bottom_right = self.planner.clone();
-        let corner_extra = self.planner.clone();
+        let widget_position_planner = self.planner.clone();
         let startup_entity = self.planner.clone();
         let always_on_top_entity = self.planner.clone();
         let close_entity = self.planner.clone();
@@ -5163,71 +5469,6 @@ impl Render for SettingsOverlay {
             .flex()
             .flex_col()
             .gap(px(14.))
-            .child(settings_section_page(
-                self.section == SettingsSection::Profile,
-                settings_card(
-                    "Perfil",
-                    "Edite seu nome de perfil.",
-                    panel,
-                    border,
-                    fg,
-                    muted,
-                    compact_mode,
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .child(
-                            div()
-                                .id("profile-name-input")
-                                .tab_index(0)
-                                .cursor_text()
-                                .flex_1()
-                                .h(px(42.))
-                                .rounded(px(8.))
-                                .border_1()
-                                .border_color(if profile_is_active { strong } else { border })
-                                .bg(raised)
-                                .px(px(12.))
-                                .flex()
-                                .items_center()
-                                .text_color(if profile_name.is_empty() { muted } else { fg })
-                                .text_size(px(13.))
-                                .on_click(profile_click)
-                                .on_mouse_down_out(profile_blur)
-                                .child(if profile_name.is_empty() {
-                                    "Nome do perfil".to_string()
-                                } else {
-                                    profile_name
-                                }),
-                        )
-                        .child(
-                            div()
-                                .id("profile-name-save")
-                                .tab_index(0)
-                                .cursor_pointer()
-                                .px(px(14.))
-                                .h(px(42.))
-                                .rounded(px(8.))
-                                .bg(cta)
-                                .flex()
-                                .items_center()
-                                .text_color(cta_text)
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::BOLD)
-                                .hover(move |style| style.bg(cta_hover))
-                                .active(move |style| style.bg(cta_pressed))
-                                .on_click(profile_save)
-                                .child("Salvar nome"),
-                        ),
-                ),
-            ))
-            .children(profile_error.map(|error| {
-                settings_section_page(
-                    self.section == SettingsSection::Profile,
-                    text(error).text_color(rgb(0xB94A42)).text_size(px(12.)),
-                )
-            }))
             .child(settings_section_page(
                 self.section == SettingsSection::Appearance,
                 settings_card(
@@ -5340,174 +5581,17 @@ impl Render for SettingsOverlay {
                     fg,
                     muted,
                     compact_mode,
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(8.))
-                                .child(settings_choice(
-                                    "widget-top-left",
-                                    "Superior esquerdo",
-                                    corner == WidgetPosition::TopLeft,
-                                    raised,
-                                    hover,
-                                    border,
-                                    strong,
-                                    fg,
-                                    false,
-                                    false,
-                                    0,
-                                    |_, _, _| {},
-                                    move |event, window, cx| {
-                                        let _ = corner_top_left.update(cx, |planner, cx| {
-                                            planner.set_widget_position(
-                                                WidgetPosition::TopLeft,
-                                                event,
-                                                window,
-                                                cx,
-                                            )
-                                        });
-                                    },
-                                ))
-                                .child(settings_choice(
-                                    "widget-top-right",
-                                    "Superior direito",
-                                    corner == WidgetPosition::TopRight,
-                                    raised,
-                                    hover,
-                                    border,
-                                    strong,
-                                    fg,
-                                    false,
-                                    false,
-                                    0,
-                                    |_, _, _| {},
-                                    move |event, window, cx| {
-                                        let _ = corner_top_right.update(cx, |planner, cx| {
-                                            planner.set_widget_position(
-                                                WidgetPosition::TopRight,
-                                                event,
-                                                window,
-                                                cx,
-                                            )
-                                        });
-                                    },
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(8.))
-                                .child(settings_choice(
-                                    "widget-bottom-left",
-                                    "Inferior esquerdo",
-                                    corner == WidgetPosition::BottomLeft,
-                                    raised,
-                                    hover,
-                                    border,
-                                    strong,
-                                    fg,
-                                    false,
-                                    false,
-                                    0,
-                                    |_, _, _| {},
-                                    move |event, window, cx| {
-                                        let _ = corner_bottom_left.update(cx, |planner, cx| {
-                                            planner.set_widget_position(
-                                                WidgetPosition::BottomLeft,
-                                                event,
-                                                window,
-                                                cx,
-                                            )
-                                        });
-                                    },
-                                ))
-                                .child(settings_choice(
-                                    "widget-bottom-right",
-                                    "Inferior direito",
-                                    corner == WidgetPosition::BottomRight,
-                                    raised,
-                                    hover,
-                                    border,
-                                    strong,
-                                    fg,
-                                    false,
-                                    false,
-                                    0,
-                                    |_, _, _| {},
-                                    move |event, window, cx| {
-                                        let _ = corner_bottom_right.update(cx, |planner, cx| {
-                                            planner.set_widget_position(
-                                                WidgetPosition::BottomRight,
-                                                event,
-                                                window,
-                                                cx,
-                                            )
-                                        });
-                                    },
-                                )),
-                        )
-                        .children(
-                            [
-                                [
-                                    (
-                                        "widget-top-center",
-                                        "Centro superior",
-                                        WidgetPosition::TopCenter,
-                                    ),
-                                    (
-                                        "widget-bottom-center",
-                                        "Centro inferior",
-                                        WidgetPosition::BottomCenter,
-                                    ),
-                                ],
-                                [
-                                    (
-                                        "widget-middle-left",
-                                        "Meio esquerdo",
-                                        WidgetPosition::MiddleLeft,
-                                    ),
-                                    (
-                                        "widget-middle-right",
-                                        "Meio direito",
-                                        WidgetPosition::MiddleRight,
-                                    ),
-                                ],
-                            ]
-                            .into_iter()
-                            .map(|row| {
-                                let planner = corner_extra.clone();
-                                div().flex().gap(px(8.)).children(row.into_iter().map(
-                                    move |(id, label, position)| {
-                                        let planner = planner.clone();
-                                        settings_choice(
-                                            id,
-                                            label,
-                                            corner == position,
-                                            raised,
-                                            hover,
-                                            border,
-                                            strong,
-                                            fg,
-                                            false,
-                                            false,
-                                            0,
-                                            |_, _, _| {},
-                                            move |event, window, cx| {
-                                                let _ = planner.update(cx, |planner, cx| {
-                                                    planner.set_widget_position(
-                                                        position, event, window, cx,
-                                                    )
-                                                });
-                                            },
-                                        )
-                                    },
-                                ))
-                            }),
-                        ),
+                    widget_position_selector(
+                        corner,
+                        widget_position_planner,
+                        dark,
+                        raised,
+                        hover,
+                        border,
+                        strong,
+                        fg,
+                        muted,
+                    ),
                 ),
             ))
             .child(settings_section_page(
@@ -5597,22 +5681,6 @@ impl Render for SettingsOverlay {
             .flex()
             .flex_col()
             .gap(px(if compact_mode { 5. } else { 11. }))
-            .child(settings_nav_item(
-                "settings-nav-profile",
-                "Perfil",
-                icons::Icon::User,
-                self.section == SettingsSection::Profile,
-                raised,
-                hover,
-                border,
-                strong,
-                fg,
-                dark,
-                cx.listener(|this, _, _, cx| {
-                    this.section = SettingsSection::Profile;
-                    cx.notify();
-                }),
-            ))
             .child(settings_nav_item(
                 "settings-nav-appearance",
                 "Aparência",
@@ -5787,13 +5855,6 @@ impl Render for SettingsOverlay {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key.as_str() == "escape" {
                     this.close(window, cx);
-                } else {
-                    let _ = this.planner.update(cx, |planner, cx| {
-                        if planner.active_field == Field::Profile {
-                            planner.edit_key(event, cx);
-                            cx.notify();
-                        }
-                    });
                 }
             }))
             .child(settings_card)
@@ -6409,7 +6470,10 @@ fn date_label_for(date: NaiveDate) -> String {
 }
 
 fn settings_section_page(visible: bool, content: impl IntoElement + 'static) -> impl IntoElement {
-    div().w_full().when(visible, |page| page.child(content))
+    div()
+        .w_full()
+        .when(visible, |page| page.child(content))
+        .when(!visible, |page| page.hidden())
 }
 
 fn settings_nav_item(
@@ -6628,50 +6692,171 @@ fn settings_card(
         .child(content)
 }
 
-fn settings_choice(
-    id: &'static str,
-    label: &'static str,
-    active: bool,
+fn widget_position_selector(
+    selected: WidgetPosition,
+    planner: Entity<Planner>,
+    dark: bool,
     raised: Rgba,
     hover: Rgba,
     border: Rgba,
     strong: Rgba,
     fg: Rgba,
-    is_hovered: bool,
-    has_hovered: bool,
-    transition: u32,
-    on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
-    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement + 'static {
-    let base = raised;
-    let hover = if active { raised } else { hover };
-    let element = div()
-        .id(id)
-        .tab_index(0)
-        .cursor_pointer()
-        .flex_1()
-        .rounded(px(8.))
-        .border_1()
-        .border_color(if active { strong } else { border })
-        .bg(base)
-        .px(px(12.))
-        .py(px(11.))
-        .text_color(fg)
-        .text_size(px(12.))
-        .focus(move |style| style.border_color(strong).bg(hover))
-        .active(move |style| style.bg(raised))
-        .on_hover(on_hover)
-        .on_click(click)
-        .child(label);
-    animated_background(
-        element,
-        id,
-        base,
-        is_hovered,
-        has_hovered,
-        transition,
-        hover,
-    )
+    muted: Rgba,
+) -> impl IntoElement {
+    let positions = [
+        [
+            (
+                "widget-top-left",
+                "Superior esquerdo",
+                Some(WidgetPosition::TopLeft),
+            ),
+            (
+                "widget-top-center",
+                "Centro superior",
+                Some(WidgetPosition::TopCenter),
+            ),
+            (
+                "widget-top-right",
+                "Superior direito",
+                Some(WidgetPosition::TopRight),
+            ),
+        ],
+        [
+            (
+                "widget-middle-left",
+                "Meio esquerdo",
+                Some(WidgetPosition::MiddleLeft),
+            ),
+            ("widget-middle-empty", "", None),
+            (
+                "widget-middle-right",
+                "Meio direito",
+                Some(WidgetPosition::MiddleRight),
+            ),
+        ],
+        [
+            (
+                "widget-bottom-left",
+                "Inferior esquerdo",
+                Some(WidgetPosition::BottomLeft),
+            ),
+            (
+                "widget-bottom-center",
+                "Centro inferior",
+                Some(WidgetPosition::BottomCenter),
+            ),
+            (
+                "widget-bottom-right",
+                "Inferior direito",
+                Some(WidgetPosition::BottomRight),
+            ),
+        ],
+    ];
+    let label = positions
+        .iter()
+        .flatten()
+        .find_map(|(_, label, position)| (*position == Some(selected)).then_some(*label))
+        .unwrap_or("");
+    let rows = positions.into_iter().map(|row| {
+        let planner = planner.clone();
+        div()
+            .flex()
+            .gap(px(8.))
+            .children(row.into_iter().map(move |(id, label, position)| {
+                let Some(position) = position else {
+                    return div().flex_1().h(px(34.)).into_any_element();
+                };
+                let active = selected == position;
+                let mouse_planner = planner.clone();
+                let keyboard_planner = planner.clone();
+                div()
+                    .id(id)
+                    .tab_index(0)
+                    .aria_label(label)
+                    .cursor_pointer()
+                    .flex_1()
+                    .h(px(34.))
+                    .relative()
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(border)
+                    .bg(raised)
+                    .hover(move |style| style.bg(hover).border_color(strong))
+                    .focus(move |style| style.border_color(fg))
+                    .tooltip(move |_, cx| cx.new(|_| SettingsTooltip { label, dark }).into())
+                    .on_click(move |_, _, cx| {
+                        let _ = mouse_planner
+                            .update(cx, |planner, cx| planner.set_widget_position(position, cx));
+                    })
+                    .on_key_down(move |event: &KeyDownEvent, _, cx| {
+                        if !event.is_held
+                            && matches!(event.keystroke.key.as_str(), "enter" | "space" | " ")
+                        {
+                            let _ = keyboard_planner.update(cx, |planner, cx| {
+                                planner.set_widget_position(position, cx)
+                            });
+                            cx.stop_propagation();
+                        }
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(div().absolute().inset_0().rounded(px(6.)).with_spring(
+                        SharedString::from(format!("{id}-selection")),
+                        SpringAnimation::new(spring(230., 23., 1.)).to(if active {
+                            1.0_f32
+                        } else {
+                            0.0_f32
+                        }),
+                        move |element, amount: f32| {
+                            element.bg(strong).opacity(amount.clamp(0., 1.))
+                        },
+                    ))
+                    .child(div().with_spring(
+                        SharedString::from(format!("{id}-widget")),
+                        SpringAnimation::new(spring(230., 23., 1.)).to(if active {
+                            1.0_f32
+                        } else {
+                            0.0_f32
+                        }),
+                        move |element, amount: f32| {
+                            let amount = amount.clamp(0., 1.);
+                            let selected_color = if dark { rgb(0x24282D) } else { rgb(0xFFFFFF) };
+                            element
+                                .w(px(22. + 4. * amount))
+                                .h(px(10. + 2. * amount))
+                                .rounded(px(3.))
+                                .bg(lerp_rgba(border, selected_color, amount))
+                        },
+                    ))
+                    .into_any_element()
+            }))
+    });
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(10.))
+        .child(
+            div()
+                .w_full()
+                .max_w(px(340.))
+                .p(px(12.))
+                .rounded(px(12.))
+                .border_1()
+                .border_color(border)
+                .bg(raised)
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .children(rows),
+        )
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(muted)
+                .child(format!("Posição selecionada: {label}")),
+        )
 }
 
 fn first_of_month(date: NaiveDate) -> NaiveDate {
@@ -6763,28 +6948,6 @@ fn lerp_rgba(from: Rgba, to: Rgba, amount: f32) -> Rgba {
     )
 }
 
-fn animated_background<E: IntoElement + Styled + 'static>(
-    element: E,
-    id: &'static str,
-    base: Rgba,
-    hovered: bool,
-    seen: bool,
-    transition: u32,
-    hover: Rgba,
-) -> impl IntoElement + 'static {
-    let from = if seen && !hovered { hover } else { base };
-    let to = if seen && hovered { hover } else { base };
-    let animation_id = SharedString::from(format!(
-        "{id}-{}-{transition}",
-        if hovered { "hovered" } else { "rest" }
-    ));
-    element.with_animation(
-        animation_id,
-        Animation::new(std::time::Duration::from_millis(130)),
-        move |element, delta| element.bg(lerp_rgba(from, to, delta)),
-    )
-}
-
 fn filter_section(label: &'static str, _raised: Rgba, fg: Rgba) -> Div {
     div().flex().flex_col().gap(px(4.)).child(
         text(label)
@@ -6792,6 +6955,123 @@ fn filter_section(label: &'static str, _raised: Rgba, fg: Rgba) -> Div {
             .text_size(px(11.))
             .font_weight(FontWeight::BOLD),
     )
+}
+
+fn animated_add_button(
+    id: &'static str,
+    kind: AddButtonKind,
+    hovered: bool,
+    pressed: bool,
+    base: Rgba,
+    hover: Rgba,
+    pressed_color: Rgba,
+    foreground: Rgba,
+    focus_border: Rgba,
+    cx: &Context<Planner>,
+) -> impl IntoElement + 'static {
+    let release_planner = cx.entity().downgrade();
+    let visual = div().size_full().with_spring(
+        SharedString::from(format!("{id}-hover-motion")),
+        SpringAnimation::new(spring(280., 24., 1.)).to(if hovered { 1.0_f32 } else { 0.0_f32 }),
+        move |element, hover_progress: f32| {
+            element.child(div().size_full().with_spring(
+                SharedString::from(format!("{id}-press-motion")),
+                SpringAnimation::new(spring(420., 25., 1.)).to(if pressed {
+                    1.0_f32
+                } else {
+                    0.0_f32
+                }),
+                move |element, press_progress: f32| {
+                    let h = hover_progress.clamp(0., 1.);
+                    let p = press_progress.clamp(0., 1.);
+                    let side = 40. + h * 1.5 - p * 4.5;
+                    let inset = (40. - side) / 2.;
+                    let color = lerp_rgba(lerp_rgba(base, hover, h), pressed_color, p);
+                    element.relative().child(
+                        div()
+                            .absolute()
+                            .left(px(inset))
+                            .top(px(inset - h * 1.5 + p))
+                            .size(px(side))
+                            .rounded(px(10. - p))
+                            .bg(color)
+                            .shadow(vec![
+                                BoxShadow::new(
+                                    px(0.),
+                                    px(1. + h * 3.),
+                                    Rgba::new(0., 0., 0., 0.10 + h * 0.14),
+                                )
+                                .blur_radius(px(3. + h * 7.)),
+                            ])
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(foreground)
+                            .font_weight(FontWeight::BOLD)
+                            .text_size(px(20. + h - p))
+                            .child("+"),
+                    )
+                },
+            ))
+        },
+    );
+    div()
+        .id(id)
+        .tab_index(0)
+        .cursor_pointer()
+        .size(px(40.))
+        .relative()
+        .rounded(px(10.))
+        .focus(move |style| style.border_1().border_color(focus_border))
+        .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+            let next = if *over {
+                Some(kind)
+            } else if this.add_button_hovered == Some(kind) {
+                None
+            } else {
+                this.add_button_hovered
+            };
+            if this.add_button_hovered != next {
+                this.add_button_hovered = next;
+                cx.notify();
+            }
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                this.add_button_pressed = Some(kind);
+                cx.notify();
+            }),
+        )
+        .on_mouse_up_all(move |event: &MouseUpEvent, phase, _, _, cx| {
+            if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                let _ = release_planner.update(cx, |this, cx| {
+                    if this.add_button_pressed == Some(kind) {
+                        this.add_button_pressed = None;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .on_click(cx.listener(move |this, event, window, cx| match kind {
+            AddButtonKind::Task => this.add(event, window, cx),
+            AddButtonKind::Theme => this.open_theme_editor(None, cx),
+        }))
+        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+            if !event.is_held && matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                match kind {
+                    AddButtonKind::Task => {
+                        this.task_menu_open = None;
+                        this.task_menu_position = None;
+                        this.open_editor(None, window, cx);
+                    }
+                    AddButtonKind::Theme => this.open_theme_editor(None, cx),
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }
+        }))
+        .child(visual)
 }
 
 fn pagination_controls(
@@ -7165,6 +7445,7 @@ fn routine_fields(
     accent: Rgba,
     error: Option<&str>,
     day_controls: impl IntoElement,
+    frequency_focused: bool,
     frequency_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     start_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     end_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -7267,18 +7548,23 @@ fn routine_fields(
         .child(text("DIAS DA SEMANA").text_color(muted).text_size(px(11.)))
         .child(day_controls)
         .child(text("FREQUÊNCIA").text_color(muted).text_size(px(11.)))
-        .child(option_toggle(
-            "routine-frequency",
-            once,
-            "Várias vezes ao dia",
-            "Uma vez ao dia",
-            toggle_width,
-            raised,
-            accent,
-            fg,
-            muted,
-            frequency_click,
-        ))
+        .child(
+            div()
+                .rounded(px(8.))
+                .when(frequency_focused, |el| el.border_1().border_color(fg))
+                .child(option_toggle(
+                    "routine-frequency",
+                    once,
+                    "Várias vezes ao dia",
+                    "Uma vez ao dia",
+                    toggle_width,
+                    raised,
+                    accent,
+                    fg,
+                    muted,
+                    frequency_click,
+                )),
+        )
         .child(
             div()
                 .flex()
@@ -7327,6 +7613,7 @@ fn editor_panel(
     cursor: usize,
     select_all: bool,
     editing: bool,
+    keyboard_stop: Option<EditorStop>,
     title_mouse_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     description_mouse_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     title_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -7708,11 +7995,12 @@ fn editor_panel(
                         )
                 ))
                 .children(routine.then(|| routine_fields(
-                    time, routine_end, routine_interval, routine_once, (available_width - px(48.)).min(px(300.)), active, cursor, fg, muted, border, raised, accent, error, day_controls,
+                    time, routine_end, routine_interval, routine_once, (available_width - px(48.)).min(px(300.)), active, cursor, fg, muted, border, raised, accent, error, day_controls, keyboard_stop == Some(EditorStop::Frequency),
                     routine_frequency_click, routine_start_click, routine_end_click, routine_interval_click,
                 )))
                 .children((!editing).then(|| {
                     div().id("routine-toggle").cursor_pointer().flex().items_center().gap(px(8.)).text_color(fg).text_size(px(13.))
+                        .when(keyboard_stop == Some(EditorStop::Routine), |el| el.rounded(px(6.)).border_1().border_color(fg))
                         .on_click(routine_toggle)
                         .child(task_checkbox("routine-checkbox".into(), routine, false, px(22.), panel, raised, border, strong, accent, rgb(0x23262B), fg, false))
                         .child("Criar rotina")
@@ -7724,7 +8012,8 @@ fn editor_panel(
                         .font_weight(FontWeight::BOLD),
                 )
                 .child(
-                    option_toggle("field-space", space == Space::Personal, "Trabalho", "Pessoal", (available_width - px(48.)).min(px(300.)), raised, accent, fg, muted, space_click),
+                    div().rounded(px(8.)).when(keyboard_stop == Some(EditorStop::Space), |el| el.border_1().border_color(fg))
+                        .child(option_toggle("field-space", space == Space::Personal, "Trabalho", "Pessoal", (available_width - px(48.)).min(px(300.)), raised, accent, fg, muted, space_click)),
                 )
                 .child(
                     div()
@@ -7753,6 +8042,7 @@ fn editor_panel(
                         .child(
                             div()
                                 .id("cancel-editor")
+                                .when(keyboard_stop == Some(EditorStop::Cancel), |el| el.border_1().border_color(fg))
                                 .cursor_pointer()
                                 .px(px(14.))
                                 .py(px(10.))
@@ -7773,6 +8063,7 @@ fn editor_panel(
                         .child(
                             div()
                                 .id("save-editor")
+                                .when(keyboard_stop == Some(EditorStop::Save), |el| el.border_1().border_color(fg))
                                 .cursor_pointer()
                                 .px(px(15.))
                                 .py(px(10.))

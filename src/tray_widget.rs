@@ -92,7 +92,6 @@ mod platform {
         fn SendMessageW(hwnd: Hwnd, message: Uint, wparam: Wparam, lparam: Lparam) -> Lresult;
         fn ShowWindow(hwnd: Hwnd, command: i32) -> Bool;
         fn IsWindow(hwnd: Hwnd) -> Bool;
-        fn IsWindowVisible(hwnd: Hwnd) -> Bool;
         fn SetForegroundWindow(hwnd: Hwnd) -> Bool;
         fn CreatePopupMenu() -> Hmenu;
         fn AppendMenuW(menu: Hmenu, flags: Uint, id: usize, text: *const u16) -> Bool;
@@ -229,14 +228,6 @@ mod platform {
             unsafe {
                 ShowWindow(self.hwnd, SW_HIDE);
                 show_companion(&self.state, true);
-            }
-        }
-
-        pub fn toggle_main(&self) {
-            if unsafe { IsWindowVisible(self.hwnd) } != 0 {
-                self.hide_main();
-            } else {
-                self.show_main();
             }
         }
     }

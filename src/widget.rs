@@ -6,7 +6,7 @@ use std::time::Duration;
 use gpui::prelude::*;
 use gpui::*;
 
-use crate::themes::{rgb, rgba};
+use crate::themes::rgb;
 use crate::{icons, text};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
